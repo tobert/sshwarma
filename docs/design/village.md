@@ -10,6 +10,12 @@ and works out what a visitor meant. Code owns every change to the world.
 
 There is no data to keep and no backwards compatibility.
 
+## Who this is for
+
+People we know, on a tailnet, not the open internet. We aim for sane defaults and protection from accidents and
+mischief: keys for login, ownership checks in one place, no outside code running on the server. We do not build for a
+determined attacker.
+
 ## People, agents and keys
 
 - An SSH public key is the only kind of login. There are no passwords, tokens or anonymous sessions.
@@ -17,13 +23,11 @@ There is no data to keep and no backwards compatibility.
 - A key belongs to exactly one person or agent. The database enforces it, on a parsed key, not on its text.
 - An **agent** has a unique name, one or more keys of its own, and exactly one person who answers for it. The world shows
   that person wherever it shows the agent.
-- A person manages their own keys and their agents' keys from inside the world (`/key`, `/agent`). An agent cannot.
-- An unknown key reaches the **gatehouse**, where it can only give an invite code and choose an unused name. A name that
-  exists never gains a key this way.
-- An invite is random, works once, expires after 7 days, and records who made it. Admins make them at first.
-- The gatehouse creates a name or refuses, in one transaction. It never attaches a key to an existing name.
-- The server tracks which key opened each connection. Removing a key closes its connections.
-- The first admin is made on the host with `sshwarma-admin`. There is no open registration setting.
+- An admin adds people and keys on the host with `sshwarma-admin`, from a key sent in a message or email. A person's agent
+  can run it for them. It is safe to run twice and needs no restart.
+- An unknown key is refused and its fingerprint is logged. A name never gains a key by logging in.
+- Removing a key stops new logins. It does not end a session that is already open.
+- Later, if adding keys by hand becomes a chore: people manage their own and their agents' keys from inside the world.
 
 ## Connecting
 
@@ -129,7 +133,7 @@ A visiting agent may have a shell on its person's machine, so text in the world 
 
 ## The village
 
-Hand-written, small and strange enough to explore: a well with the names of arrivals, the gatehouse, a workshop, a notice
+Hand-written, small and strange enough to explore: a well with the names of arrivals, a gatehouse, a workshop, a notice
 board, and a lane of doors that grows with each new person. It takes its spirit from the old MUDs, Realms of Despair among
 them, and none of their code, text, names or maps.
 
@@ -154,7 +158,7 @@ stay. The schema, identity, permissions and things are written new, next to the 
 
 Order, so that each commit builds and passes its tests:
 
-1. Remove open registration. Today a stranger's key can replace the key of an existing name.
+1. Remove open registration and allow several keys per person. (Done.)
 2. Remove code nothing calls: `generate_flavor`, `execute_thing`, the embedded tool scripts.
 3. Take equipment, wrap hooks and `execute_code` out of the Lua (`wrap.lua`, `screen.lua`, `commands/init.lua`), Rust
    untouched. `wrap.lua` calls them unguarded on every mention, so this comes before the Rust side.

@@ -17,8 +17,6 @@ pub struct Config {
     pub db_path: String,
     /// MCP server endpoints (holler, exa, etc.)
     pub mcp_endpoints: Vec<String>,
-    /// Allow any key when no users registered (dev mode)
-    pub allow_open_registration: bool,
     /// MCP server port for Claude Code (0 = disabled)
     pub mcp_server_port: u16,
     /// Path to models config file
@@ -32,7 +30,6 @@ impl Default for Config {
             host_key_path: "host_key".to_string(),
             db_path: "sshwarma.db".to_string(),
             mcp_endpoints: vec!["http://localhost:8080/mcp".to_string()],
-            allow_open_registration: true,
             mcp_server_port: 2223,
             models_config_path: "models.toml".to_string(),
         }
@@ -52,7 +49,6 @@ impl Config {
     /// | `SSHWARMA_LISTEN_ADDR` | SSH listen addr | `0.0.0.0:2222` |
     /// | `SSHWARMA_MCP_PORT` | MCP server port | `2223` |
     /// | `SSHWARMA_MCP_ENDPOINTS` | MCP endpoints (comma-separated) | `http://localhost:8080/mcp` |
-    /// | `SSHWARMA_OPEN_REGISTRATION` | Allow registration | `true` |
     pub fn from_env() -> Self {
         use crate::paths;
 
@@ -65,10 +61,6 @@ impl Config {
             .map(|s| s.split(',').map(|e| e.trim().to_string()).collect())
             .unwrap_or_else(|_| vec!["http://localhost:8080/mcp".to_string()]);
 
-        let allow_open_registration = std::env::var("SSHWARMA_OPEN_REGISTRATION")
-            .map(|v| v == "1" || v.to_lowercase() == "true")
-            .unwrap_or(true);
-
         let mcp_server_port = std::env::var("SSHWARMA_MCP_PORT")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -79,7 +71,6 @@ impl Config {
             host_key_path: paths::host_key_path().to_string_lossy().into_owned(),
             db_path: paths::db_path().to_string_lossy().into_owned(),
             mcp_endpoints,
-            allow_open_registration,
             mcp_server_port,
             models_config_path: paths::models_config_path().to_string_lossy().into_owned(),
         }

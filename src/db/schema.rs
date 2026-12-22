@@ -4,7 +4,7 @@
 //! Uses UUIDv7 for primary keys (time-sortable) and fractional REAL for ordering.
 
 /// Schema version for migrations
-pub const SCHEMA_VERSION: i32 = 104; // 104: Add copied_from for CoW tracking
+pub const SCHEMA_VERSION: i32 = 105; // 105: ssh_keys replaces agent_auth
 
 /// Complete schema SQL
 pub const SCHEMA: &str = r#"
@@ -50,14 +50,16 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON agent_sessions(agent_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_active ON agent_sessions(disconnected_at) WHERE disconnected_at IS NULL;
 
-CREATE TABLE IF NOT EXISTS agent_auth (
+CREATE TABLE IF NOT EXISTS ssh_keys (
+    fingerprint TEXT PRIMARY KEY,           -- SHA256:..., one owner per key
     agent_id TEXT NOT NULL,
-    auth_kind TEXT NOT NULL,                -- 'pubkey', 'api_key', 'mcp_token', 'local'
-    auth_data TEXT NOT NULL,                -- key fingerprint, hashed token, etc.
+    public_key TEXT NOT NULL,               -- OpenSSH text
+    comment TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    PRIMARY KEY (agent_id, auth_kind),
     FOREIGN KEY (agent_id) REFERENCES agents(id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_ssh_keys_agent ON ssh_keys(agent_id);
 
 --------------------------------------------------------------------------------
 -- ROOMS

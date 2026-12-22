@@ -1,217 +1,96 @@
-//! sshwarma-admin - CLI for managing sshwarma users and keys
-//!
-//! Usage:
-//!   sshwarma-admin add <handle> <pubkey-file>
-//!   sshwarma-admin add <handle> --key "ssh-ed25519 AAAA..."
-//!   sshwarma-admin remove <handle>
-//!   sshwarma-admin remove-key <pubkey>
-//!   sshwarma-admin list
-//!   sshwarma-admin keys <handle>
+//! sshwarma-admin - manage who can log in. Works while the server is running.
 
-use anyhow::{Context, Result};
-use std::env;
-use std::fs;
-use std::path::Path;
+use std::io::Read;
 
+use anyhow::{bail, Context, Result};
+
+use sshwarma::db::keys::{parse_public_keys, KeysAdded};
 use sshwarma::db::Database;
 use sshwarma::paths;
 
+const USAGE: &str = r#"sshwarma-admin - manage who can log in (no restart needed)
+
+  add <name> <key>        create a person with their first key
+  add-key <name> <key>    give an existing person another key
+  keys <name>             show a person's keys
+  list                    show everyone
+  remove-key <SHA256:..>  remove one key
+  remove <name>           remove all of a person's keys; their name stays taken
+
+<key> is the public key itself in quotes, a .pub file, or - to read stdin.
+A file or stdin may hold several keys, one per line:
+
+  sshwarma-admin add fern "ssh-ed25519 AAAAC3... fern@laptop"
+  sshwarma-admin add-key fern ~/fern-desktop.pub
+  curl -sf https://github.com/fern.keys | sshwarma-admin add fern -
+
+Running the same add twice is safe. Any failure changes nothing and exits 1.
+Removing a key stops new logins; it does not end a session that is already open.
+SSHWARMA_DB overrides the database path."#;
+
 fn main() -> Result<()> {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    if args.len() < 2 {
-        print_usage();
-        return Ok(());
-    }
-
-    let db_path = paths::db_path();
-    let db = Database::open(&db_path).context("failed to open database")?;
-
-    match args[1].as_str() {
-        "add" => cmd_add(&db, &args[2..])?,
-        "remove" => cmd_remove(&db, &args[2..])?,
-        "remove-key" => cmd_remove_key(&db, &args[2..])?,
-        "list" => cmd_list(&db)?,
-        "keys" => cmd_keys(&db, &args[2..])?,
-        "help" | "--help" | "-h" => print_usage(),
-        cmd => {
-            eprintln!("Unknown command: {}", cmd);
-            print_usage();
-            std::process::exit(1);
+    match args.as_slice() {
+        [] | ["help" | "--help" | "-h"] => println!("{USAGE}"),
+        ["add", name, key] => {
+            let keys = parse_public_keys(&read_key(key)?)?;
+            report(name, &open()?.add_person(name, &keys)?);
+        }
+        ["add-key", name, key] => {
+            let keys = parse_public_keys(&read_key(key)?)?;
+            report(name, &open()?.add_keys(name, &keys)?);
+        }
+        ["keys", name] => {
+            for key in open()?.list_keys_for_user(name)? {
+                println!("{} {}", key.fingerprint, key.comment);
+            }
+        }
+        ["list"] => {
+            for user in open()?.list_users()? {
+                println!("{} ({} keys)", user.handle, user.key_count);
+            }
+        }
+        ["remove-key", fingerprint] => {
+            if !open()?.remove_key(fingerprint)? {
+                bail!("no key with fingerprint {fingerprint}");
+            }
+            println!("removed {fingerprint}");
+        }
+        ["remove", name] => {
+            let count = open()?.lock_out(name)?;
+            println!("removed {count} keys from {name}");
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            bail!("did not understand: {}", args.join(" "));
         }
     }
-
     Ok(())
 }
 
-fn print_usage() {
-    eprintln!(
-        r#"sshwarma-admin - Manage sshwarma users and SSH keys
-
-Usage:
-  sshwarma-admin add <handle> <pubkey-file>
-  sshwarma-admin add <handle> --key "ssh-ed25519 AAAA..."
-  sshwarma-admin remove <handle>
-  sshwarma-admin remove-key "ssh-ed25519 AAAA..."
-  sshwarma-admin list
-  sshwarma-admin keys <handle>
-
-Environment:
-  SSHWARMA_DB    Override database path
-
-Paths:
-  Data:   {data}
-  Config: {config}
-  DB:     {db}
-
-Examples:
-  sshwarma-admin add amy ~/.ssh/id_ed25519.pub
-  sshwarma-admin add bob --key "ssh-ed25519 AAAAC3... bob@laptop"
-  sshwarma-admin list
-  sshwarma-admin keys amy
-"#,
-        data = paths::data_dir().display(),
-        config = paths::config_dir().display(),
-        db = paths::db_path().display(),
-    );
+fn open() -> Result<Database> {
+    Database::open(paths::db_path()).context("failed to open database")
 }
 
-fn cmd_add(db: &Database, args: &[String]) -> Result<()> {
-    if args.len() < 2 {
-        anyhow::bail!("Usage: sshwarma-admin add <handle> <pubkey-file | --key 'key'>");
+fn read_key(source: &str) -> Result<String> {
+    if source == "-" {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        return Ok(text);
     }
-
-    let handle = &args[0];
-
-    let pubkey = if args[1] == "--key" {
-        if args.len() < 3 {
-            anyhow::bail!("--key requires a key string");
-        }
-        args[2].clone()
-    } else {
-        // Read from file
-        let path = Path::new(&args[1]);
-        fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?
-            .trim()
-            .to_string()
-    };
-
-    // Parse key to get type and comment
-    let parts: Vec<&str> = pubkey.split_whitespace().collect();
-    if parts.is_empty() {
-        anyhow::bail!("invalid public key format");
+    if source.contains(char::is_whitespace) && !std::path::Path::new(source).exists() {
+        return Ok(source.to_string());
     }
-
-    let key_type = parts[0];
-    let comment = parts.get(2).copied();
-
-    // Store just the first two parts (type + base64) as the canonical key
-    let canonical_key = if parts.len() >= 2 {
-        format!("{} {}", parts[0], parts[1])
-    } else {
-        pubkey.clone()
-    };
-
-    db.add_pubkey(handle, &canonical_key, key_type, comment)?;
-
-    println!("Added key for {}", handle);
-    if let Some(c) = comment {
-        println!("  Type: {}", key_type);
-        println!("  Comment: {}", c);
-    }
-
-    Ok(())
+    std::fs::read_to_string(source).with_context(|| format!("failed to read key file {source:?}"))
 }
 
-fn cmd_remove(db: &Database, args: &[String]) -> Result<()> {
-    if args.is_empty() {
-        anyhow::bail!("Usage: sshwarma-admin remove <handle>");
+fn report(name: &str, result: &KeysAdded) {
+    for fingerprint in &result.added {
+        println!("{name}: added {fingerprint}");
     }
-
-    let handle = &args[0];
-
-    if db.remove_user(handle)? {
-        println!("Removed user {} and all their keys", handle);
-    } else {
-        println!("User {} not found", handle);
+    for fingerprint in &result.already_there {
+        println!("{name}: already has {fingerprint}");
     }
-
-    Ok(())
-}
-
-fn cmd_remove_key(db: &Database, args: &[String]) -> Result<()> {
-    if args.is_empty() {
-        anyhow::bail!("Usage: sshwarma-admin remove-key <pubkey>");
-    }
-
-    let pubkey = &args[0];
-
-    // Normalize key (take first two parts)
-    let parts: Vec<&str> = pubkey.split_whitespace().collect();
-    let canonical_key = if parts.len() >= 2 {
-        format!("{} {}", parts[0], parts[1])
-    } else {
-        pubkey.clone()
-    };
-
-    if db.remove_pubkey(&canonical_key)? {
-        println!("Removed key");
-    } else {
-        println!("Key not found");
-    }
-
-    Ok(())
-}
-
-fn cmd_list(db: &Database) -> Result<()> {
-    let users = db.list_users()?;
-
-    if users.is_empty() {
-        println!("No users registered");
-        return Ok(());
-    }
-
-    println!("Users:");
-    for user in users {
-        let last_seen = user.last_seen.as_deref().unwrap_or("never");
-        println!(
-            "  {} ({} keys, last seen: {})",
-            user.handle, user.key_count, last_seen
-        );
-    }
-
-    Ok(())
-}
-
-fn cmd_keys(db: &Database, args: &[String]) -> Result<()> {
-    if args.is_empty() {
-        anyhow::bail!("Usage: sshwarma-admin keys <handle>");
-    }
-
-    let handle = &args[0];
-    let keys = db.list_keys_for_user(handle)?;
-
-    if keys.is_empty() {
-        println!("No keys for {}", handle);
-        return Ok(());
-    }
-
-    println!("Keys for {}:", handle);
-    for key in keys {
-        let comment = key.comment.as_deref().unwrap_or("");
-        // Show abbreviated key
-        let key_preview = if key.pubkey.len() > 40 {
-            format!(
-                "{}...{}",
-                &key.pubkey[..20],
-                &key.pubkey[key.pubkey.len() - 10..]
-            )
-        } else {
-            key.pubkey.clone()
-        };
-        println!("  {} {} ({})", key.key_type, key_preview, comment);
-    }
-
-    Ok(())
 }

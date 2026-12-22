@@ -53,12 +53,7 @@ async fn main() -> Result<()> {
     // Check users
     let users = db.list_users()?;
     if users.is_empty() {
-        if config.allow_open_registration {
-            warn!("no users registered - running in open mode");
-            warn!("use sshwarma-admin to add users");
-        } else {
-            anyhow::bail!("no users registered and open registration disabled");
-        }
+        warn!("nobody can log in yet: add a person with sshwarma-admin, no restart needed");
     } else {
         info!("{} users registered", users.len());
     }

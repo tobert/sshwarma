@@ -1,5 +1,6 @@
 //! SSH connection handler
 
+use crate::db::keys::fingerprint;
 use crate::db::rows::Row;
 use crate::lua::{mcp_request_handler, LuaRuntime, McpBridge};
 use crate::model::ModelHandle;
@@ -9,7 +10,7 @@ use crate::ssh::screen::spawn_screen_refresh;
 use crate::ssh::session::SessionState;
 use crate::ssh::streaming::{push_updates_task, RowUpdate};
 use crate::state::SharedState;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use russh::server::{self, Handle, Msg, Session};
 use russh::{Channel, ChannelId, CryptoVec, Pty};
 use std::sync::Arc;
@@ -321,68 +322,30 @@ impl server::Handler for SshHandler {
         _user: &str,
         key: &russh::keys::PublicKey,
     ) -> Result<server::Auth, Self::Error> {
-        let key_str = key.to_string();
-
-        if let Ok(Some(handle)) = self.state.db.lookup_handle_by_pubkey(&key_str) {
-            info!(handle, "key recognized");
-            Ok(server::Auth::Accept)
-        } else if self.state.config.allow_open_registration {
-            info!("open registration enabled, accepting new key");
-            Ok(server::Auth::Accept)
-        } else {
-            warn!("unknown key");
-            Ok(server::Auth::Reject {
-                proceed_with_methods: None,
-                partial_success: false,
-            })
+        match self.state.db.name_for_key(key)? {
+            Some(_) => Ok(server::Auth::Accept),
+            None => {
+                // The fingerprint lets an admin match a failed login to a key they were sent
+                warn!(fingerprint = %fingerprint(key), "unknown key refused");
+                Ok(server::Auth::reject())
+            }
         }
     }
 
+    /// The key decides who this is. The SSH username is ignored.
     async fn auth_publickey(
         &mut self,
-        user: &str,
+        _user: &str,
         key: &russh::keys::PublicKey,
     ) -> Result<server::Auth, Self::Error> {
-        let key_str = key.to_string();
-
-        // Check existing user
-        if let Ok(Some(handle)) = self.state.db.lookup_handle_by_pubkey(&key_str) {
-            info!(handle = %handle, "authenticated");
-            if let Err(e) = self.init_session(&handle).await {
-                tracing::error!("Failed to create session for '{}': {}", handle, e);
-                return Ok(server::Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-            return Ok(server::Auth::Accept);
-        }
-
-        // Open registration
-        if self.state.config.allow_open_registration {
-            let handle = user.to_string();
-            if let Err(e) = self.state.db.add_pubkey(&handle, &key_str, "ssh", None) {
-                warn!("failed to register user: {}", e);
-                return Ok(server::Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-            info!(handle = %handle, "registered new user");
-            if let Err(e) = self.init_session(&handle).await {
-                tracing::error!("Failed to create session for '{}': {}", handle, e);
-                return Ok(server::Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
-            }
-            return Ok(server::Auth::Accept);
-        }
-
-        Ok(server::Auth::Reject {
-            proceed_with_methods: None,
-            partial_success: false,
-        })
+        let Some(name) = self.state.db.name_for_key(key)? else {
+            return Ok(server::Auth::reject());
+        };
+        self.init_session(&name)
+            .await
+            .with_context(|| format!("failed to start a session for {name}"))?;
+        info!(%name, "authenticated");
+        Ok(server::Auth::Accept)
     }
 
     async fn channel_open_session(

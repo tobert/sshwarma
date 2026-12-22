@@ -9,6 +9,7 @@ pub mod agents;
 pub mod buffers;
 pub mod equipped;
 pub mod exits;
+pub mod keys;
 pub mod rooms;
 pub mod rows;
 pub mod scripts;
@@ -85,8 +86,15 @@ impl Database {
     fn init(&self) -> Result<()> {
         let version = self.get_schema_version()?;
 
-        if version < SCHEMA_VERSION {
-            // Fresh install or major upgrade - apply full schema
+        if version != 0 && version != SCHEMA_VERSION {
+            // CREATE TABLE IF NOT EXISTS would silently keep the old tables
+            anyhow::bail!(
+                "database has schema version {version}, this build needs {SCHEMA_VERSION}, and \
+                 there are no migrations yet: move the old file away to start a new world"
+            );
+        }
+
+        if version == 0 {
             self.conn()?
                 .execute_batch(SCHEMA)
                 .context("failed to create schema")?;
@@ -167,16 +175,6 @@ pub struct UserInfo {
     pub key_count: usize,
 }
 
-/// Legacy pubkey info
-#[derive(Debug, Clone)]
-pub struct PubkeyInfo {
-    pub key: String,
-    pub pubkey: String, // Alias for key
-    pub key_type: String,
-    pub comment: Option<String>,
-    pub created_at: String,
-}
-
 /// Legacy room info
 #[derive(Debug, Clone)]
 pub struct RoomInfo {
@@ -188,16 +186,6 @@ pub struct RoomInfo {
 
 impl Database {
     // --- Legacy stubs that panic - callers need rewriting ---
-
-    /// Look up an agent handle (name) by SSH public key
-    pub fn lookup_handle_by_pubkey(&self, key: &str) -> Result<Option<String>> {
-        use agents::AuthKind;
-        if let Some(agent) = self.find_agent_by_auth(AuthKind::Pubkey, key)? {
-            Ok(Some(agent.name))
-        } else {
-            Ok(None)
-        }
-    }
 
     #[allow(unused_variables)]
     pub fn touch_user(&self, handle: &str) -> Result<()> {
@@ -580,48 +568,6 @@ impl Database {
         }
     }
 
-    /// Add a public key for a user (creates agent if not exists)
-    pub fn add_pubkey(
-        &self,
-        handle: &str,
-        key: &str,
-        _key_type: &str,
-        _comment: Option<&str>,
-    ) -> Result<()> {
-        use agents::{Agent, AgentAuth, AgentKind, AuthKind};
-
-        // Get or create agent
-        let agent = match self.get_agent_by_name(handle)? {
-            Some(a) => a,
-            None => {
-                let agent = Agent::new(handle, AgentKind::Human);
-                self.insert_agent(&agent)?;
-                agent
-            }
-        };
-
-        // Add the pubkey auth
-        let auth = AgentAuth::new(&agent.id, AuthKind::Pubkey, key);
-        self.upsert_auth(&auth)?;
-        Ok(())
-    }
-
-    /// Remove a user by handle
-    pub fn remove_user(&self, handle: &str) -> Result<bool> {
-        if let Some(agent) = self.get_agent_by_name(handle)? {
-            self.delete_agent(&agent.id)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Remove a public key
-    pub fn remove_pubkey(&self, key: &str) -> Result<bool> {
-        use agents::AuthKind;
-        self.delete_auth_by_data(AuthKind::Pubkey, key)
-    }
-
     /// List all users (human agents)
     pub fn list_users(&self) -> Result<Vec<UserInfo>> {
         use agents::AgentKind;
@@ -629,11 +575,7 @@ impl Database {
 
         let mut users = Vec::new();
         for agent in agents {
-            let auths = self.list_auth_for_agent(&agent.id)?;
-            let key_count = auths
-                .iter()
-                .filter(|a| a.kind == agents::AuthKind::Pubkey)
-                .count();
+            let key_count = self.list_keys_for_user(&agent.name)?.len();
 
             users.push(UserInfo {
                 handle: agent.name,
@@ -643,29 +585,6 @@ impl Database {
             });
         }
         Ok(users)
-    }
-
-    /// List public keys for a user
-    pub fn list_keys_for_user(&self, handle: &str) -> Result<Vec<PubkeyInfo>> {
-        use agents::AuthKind;
-
-        if let Some(agent) = self.get_agent_by_name(handle)? {
-            let auths = self.list_auth_for_agent(&agent.id)?;
-            let keys = auths
-                .into_iter()
-                .filter(|a| a.kind == AuthKind::Pubkey)
-                .map(|a| PubkeyInfo {
-                    key: a.auth_data.clone(),
-                    pubkey: a.auth_data,
-                    key_type: "ssh-ed25519".to_string(), // Assumed, not stored separately
-                    comment: None,
-                    created_at: format_timestamp(a.created_at),
-                })
-                .collect();
-            Ok(keys)
-        } else {
-            Ok(vec![])
-        }
     }
 
     /// Get all rooms with their info

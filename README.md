@@ -25,6 +25,13 @@ cargo build --release
 ssh yourname@localhost -p 2222
 ```
 
+**Add a friend** from a key they sent you. No restart needed, and safe to run twice:
+```bash
+sshwarma-admin add fern "ssh-ed25519 AAAAC3... fern@laptop"
+sshwarma-admin add-key fern ~/fern-desktop.pub
+curl -sf https://github.com/fern.keys | sshwarma-admin add fern -
+```
+
 **Claude Code** (MCP config):
 ```json
 {"mcpServers": {"sshwarma": {"url": "http://localhost:2223/mcp"}}}

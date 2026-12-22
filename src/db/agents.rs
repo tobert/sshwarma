@@ -181,64 +181,17 @@ impl AgentSession {
     }
 }
 
-/// Auth kind discriminator
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthKind {
-    Pubkey,
-    ApiKey,
-    McpToken,
-    Local,
-}
-
-impl AuthKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AuthKind::Pubkey => "pubkey",
-            AuthKind::ApiKey => "api_key",
-            AuthKind::McpToken => "mcp_token",
-            AuthKind::Local => "local",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "pubkey" => Some(AuthKind::Pubkey),
-            "api_key" => Some(AuthKind::ApiKey),
-            "mcp_token" => Some(AuthKind::McpToken),
-            "local" => Some(AuthKind::Local),
-            _ => None,
-        }
-    }
-}
-
-/// Authentication credential for an agent
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentAuth {
-    pub agent_id: String,
-    pub kind: AuthKind,
-    pub auth_data: String,
-    pub created_at: i64,
-}
-
-impl AgentAuth {
-    pub fn new(agent_id: impl Into<String>, kind: AuthKind, auth_data: impl Into<String>) -> Self {
-        Self {
-            agent_id: agent_id.into(),
-            kind,
-            auth_data: auth_data.into(),
-            created_at: now_ms(),
-        }
-    }
-}
-
 // Database operations
 impl Database {
     // --- Agent CRUD ---
 
     /// Insert a new agent
     pub fn insert_agent(&self, agent: &Agent) -> Result<()> {
-        let conn = self.conn()?;
+        Self::insert_agent_on(&*self.conn()?, agent)
+    }
+
+    /// Insert a new agent as part of a caller's transaction
+    pub(super) fn insert_agent_on(conn: &rusqlite::Connection, agent: &Agent) -> Result<()> {
         let caps_json = serde_json::to_string(&agent.capabilities)?;
         let backend_kind = agent.backend_kind.as_ref().map(|k| k.as_str());
 
@@ -537,135 +490,6 @@ impl Database {
             metadata: row.get(5)?,
         })
     }
-
-    // --- Auth CRUD ---
-
-    /// Insert or replace auth credential
-    pub fn upsert_auth(&self, auth: &AgentAuth) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute(
-            r#"
-            INSERT OR REPLACE INTO agent_auth (agent_id, auth_kind, auth_data, created_at)
-            VALUES (?1, ?2, ?3, ?4)
-            "#,
-            params![
-                auth.agent_id,
-                auth.kind.as_str(),
-                auth.auth_data,
-                auth.created_at,
-            ],
-        )
-        .context("failed to upsert auth")?;
-        Ok(())
-    }
-
-    /// Get auth by agent and kind
-    pub fn get_auth(&self, agent_id: &str, kind: AuthKind) -> Result<Option<AgentAuth>> {
-        let conn = self.conn()?;
-        let mut stmt = conn
-            .prepare(
-                r#"
-            SELECT agent_id, auth_kind, auth_data, created_at
-            FROM agent_auth WHERE agent_id = ?1 AND auth_kind = ?2
-            "#,
-            )
-            .context("failed to prepare auth query")?;
-
-        let auth = stmt
-            .query_row(params![agent_id, kind.as_str()], |row| {
-                let kind_str: String = row.get(1)?;
-                Ok(AgentAuth {
-                    agent_id: row.get(0)?,
-                    kind: AuthKind::parse(&kind_str).unwrap_or(AuthKind::Local),
-                    auth_data: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })
-            .optional()
-            .context("failed to query auth")?;
-
-        Ok(auth)
-    }
-
-    /// Find agent by auth data (e.g., pubkey fingerprint)
-    pub fn find_agent_by_auth(&self, kind: AuthKind, auth_data: &str) -> Result<Option<Agent>> {
-        let conn = self.conn()?;
-        let mut stmt = conn
-            .prepare(
-                r#"
-            SELECT a.id, a.name, a.display_name, a.agent_kind, a.capabilities, a.created_at,
-                   a.hud_script, a.wrap_script, a.context_format,
-                   a.backend_kind, a.backend_model_id, a.backend_endpoint, a.backend_config, a.system_prompt
-            FROM agents a
-            JOIN agent_auth aa ON a.id = aa.agent_id
-            WHERE aa.auth_kind = ?1 AND aa.auth_data = ?2
-            "#,
-            )
-            .context("failed to prepare agent by auth query")?;
-
-        let agent = stmt
-            .query_row(params![kind.as_str(), auth_data], |row| {
-                Self::agent_from_row(row)
-            })
-            .optional()
-            .context("failed to query agent by auth")?;
-
-        Ok(agent)
-    }
-
-    /// Delete auth credential
-    pub fn delete_auth(&self, agent_id: &str, kind: AuthKind) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute(
-            "DELETE FROM agent_auth WHERE agent_id = ?1 AND auth_kind = ?2",
-            params![agent_id, kind.as_str()],
-        )
-        .context("failed to delete auth")?;
-        Ok(())
-    }
-
-    /// Delete auth by auth_data value (e.g., pubkey fingerprint)
-    /// Returns true if a row was deleted
-    pub fn delete_auth_by_data(&self, kind: AuthKind, auth_data: &str) -> Result<bool> {
-        let conn = self.conn()?;
-        let rows = conn
-            .execute(
-                "DELETE FROM agent_auth WHERE auth_kind = ?1 AND auth_data = ?2",
-                params![kind.as_str(), auth_data],
-            )
-            .context("failed to delete auth by data")?;
-        Ok(rows > 0)
-    }
-
-    /// List all auth credentials for an agent
-    pub fn list_auth_for_agent(&self, agent_id: &str) -> Result<Vec<AgentAuth>> {
-        let conn = self.conn()?;
-        let mut stmt = conn
-            .prepare(
-                r#"
-            SELECT agent_id, auth_kind, auth_data, created_at
-            FROM agent_auth WHERE agent_id = ?1
-            ORDER BY created_at
-            "#,
-            )
-            .context("failed to prepare auth list query")?;
-
-        let auths = stmt
-            .query(params![agent_id])?
-            .mapped(|row| {
-                let kind_str: String = row.get(1)?;
-                Ok(AgentAuth {
-                    agent_id: row.get(0)?,
-                    kind: AuthKind::parse(&kind_str).unwrap_or(AuthKind::Local),
-                    auth_data: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .context("failed to list auth")?;
-
-        Ok(auths)
-    }
 }
 
 #[cfg(test)]
@@ -728,27 +552,6 @@ mod tests {
 
         let fetched = db.get_session(&session.id)?.expect("session should exist");
         assert!(!fetched.is_active());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_auth_lookup() -> Result<()> {
-        let db = Database::in_memory()?;
-
-        let agent = Agent::new("carol", AgentKind::Human);
-        db.insert_agent(&agent)?;
-
-        let auth = AgentAuth::new(&agent.id, AuthKind::Pubkey, "SHA256:abc123");
-        db.upsert_auth(&auth)?;
-
-        let found = db
-            .find_agent_by_auth(AuthKind::Pubkey, "SHA256:abc123")?
-            .expect("should find by auth");
-        assert_eq!(found.name, "carol");
-
-        let not_found = db.find_agent_by_auth(AuthKind::Pubkey, "SHA256:xyz789")?;
-        assert!(not_found.is_none());
 
         Ok(())
     }
