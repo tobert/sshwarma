@@ -8,7 +8,7 @@ join as players too. [The design](docs/design/village.md) says what this is for 
 ## Quick Start
 
 ```bash
-git clone https://github.com/atobey/sshwarma && cd sshwarma
+git clone https://github.com/tobert/sshwarma && cd sshwarma
 
 # Build and add yourself
 cargo build --release
