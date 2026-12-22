@@ -200,14 +200,14 @@ pub static ACTIONS: LazyLock<Vec<Action>> = LazyLock::new(|| {
             "The latest talk and happenings in this room, oldest first, including from before you came.",
             |s, me, a: Recent| {
                 let limit = a.limit.unwrap_or(20).clamp(1, 200);
-                Ok(json!(s.village.recent(me, limit)?))
+                Ok(json!({"events": s.village.recent(me, limit)?}))
             },
         ),
         action(
             "rooms",
             false,
             "Every room there is. You can move to any of them by name.",
-            |s, _, _: Nothing| Ok(json!(s.village.rooms()?)),
+            |s, _, _: Nothing| Ok(json!({"rooms": s.village.rooms()?})),
         ),
         action(
             "make",

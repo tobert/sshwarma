@@ -7,6 +7,7 @@ pub mod actions;
 pub mod config;
 pub mod interp;
 pub mod lua;
+pub mod mcp;
 pub mod paths;
 pub mod ssh;
 pub mod state;

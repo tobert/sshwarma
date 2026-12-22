@@ -211,11 +211,11 @@ handlers = {
     end,
     history = function(args)
         local limit = math.max(1, math.floor(tonumber(trim(args)) or 20))
-        return show_events("History", act("recent", {limit = limit}), "Nothing has happened here yet.")
+        return show_events("History", act("recent", {limit = limit}).events, "Nothing has happened here yet.")
     end,
     rooms = function()
         local lines = {}
-        for _, room in ipairs(act("rooms")) do
+        for _, room in ipairs(act("rooms").rooms) do
             table.insert(lines, room.vibe ~= "" and string.format("%s (%s)", room.name, room.vibe) or room.name)
         end
         page.show("Rooms", table.concat(lines, "\n"))

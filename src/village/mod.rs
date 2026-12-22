@@ -334,12 +334,18 @@ impl Village {
     /// How many letters, gifts and visits home wait in this actor's news. It leaves out what
     /// happens around them, which a terminal shows anyway.
     pub fn unread(&self, id: &str) -> Result<i64> {
+        self.count_news(id, "AND (e.to_id = ?2 OR e.room_id != ?4)")
+    }
+
+    /// How many events `news` has to tell this actor
+    pub fn waiting(&self, id: &str) -> Result<i64> {
+        self.count_news(id, "")
+    }
+
+    fn count_news(&self, id: &str, only: &str) -> Result<i64> {
         self.see(id, |tx, me| {
             Ok(tx.query_row(
-                &format!(
-                    "SELECT count(*) FROM events e
-                     WHERE {IS_NEWS} AND (e.to_id = ?2 OR e.room_id != ?4)"
-                ),
+                &format!("SELECT count(*) FROM events e WHERE {IS_NEWS} {only}"),
                 params![me.news_seq, me.id, me.home_id, me.place_id, me.arrived_seq],
                 |row| row.get(0),
             )?)

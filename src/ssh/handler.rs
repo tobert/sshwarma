@@ -2,12 +2,13 @@
 
 use crate::lua::LuaRuntime;
 use crate::lua::Session as Player;
+use crate::mcp;
 use crate::ssh::screen::spawn_screen_refresh;
 use crate::state::{Connected, SharedState};
 use crate::village::fingerprint;
 use anyhow::{Context, Result};
 use russh::server::{self, ChannelOpenHandle, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelId, Pty};
+use russh::{Channel, ChannelId, ChannelOpenFailure, Pty};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 use tracing::{info, warn};
@@ -17,6 +18,9 @@ pub struct SshHandler {
     pub state: Arc<SharedState>,
     /// The id of whoever's key logged in
     pub actor_id: Option<String>,
+    /// Until a terminal or MCP takes it. A connection gets one channel.
+    channel: Option<Channel<Msg>>,
+    channel_opened: bool,
     /// Shows them as here for as long as we hold it
     connected: Option<Connected>,
     /// Columns and rows. The screen task watches for changes.
@@ -29,6 +33,8 @@ impl SshHandler {
         Self {
             state,
             actor_id: None,
+            channel: None,
+            channel_opened: false,
             connected: None,
             term_size: watch::Sender::new((80, 24)),
             lua_runtime: None,
@@ -168,6 +174,12 @@ impl server::Handler for SshHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         info!(channel_id = ?channel.id(), "session channel opened");
+        if self.channel_opened {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        self.channel_opened = true;
+        self.channel = Some(channel);
         reply.accept().await;
         Ok(())
     }
@@ -192,6 +204,9 @@ impl server::Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // The terminal gets its input through `data`. Holding a channel nobody reads would block it.
+        self.channel = None;
+
         // Enter alternate screen buffer, clear it, and hide cursor
         // \x1b[?1049h = enter alternate screen buffer
         // \x1b[2J = clear entire screen
@@ -221,6 +236,36 @@ impl server::Handler for SshHandler {
         Ok(())
     }
 
+    /// `ssh -T host mcp`, the only command there is
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        command: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if command != b"mcp" {
+            let _ = session.channel_success(channel);
+            let help =
+                "The only command here is `mcp`, for agents. For a terminal, leave it out.\n";
+            let _ = session.extended_data(channel, 1, help);
+            let _ = session.exit_status_request(channel, 127);
+            let _ = session.close(channel);
+            return Ok(());
+        }
+        let (Some(actor_id), Some(stream)) = (self.actor_id.clone(), self.channel.take()) else {
+            let _ = session.channel_failure(channel);
+            return Ok(());
+        };
+        let _ = session.channel_success(channel);
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            if let Err(err) = mcp::serve(state, actor_id, stream.into_stream()).await {
+                warn!("MCP session ended badly: {err:#}");
+            }
+        });
+        Ok(())
+    }
+
     async fn data(
         &mut self,
         channel: ChannelId,
@@ -236,8 +281,7 @@ impl server::Handler for SshHandler {
 
         // Forward raw bytes to Lua for parsing - no fallback, fail visibly
         let Some(ref lua_runtime) = self.lua_runtime else {
-            tracing::error!("No Lua runtime available for input handling");
-            return Ok(());
+            return Ok(()); // MCP reads its own channel
         };
 
         let lua = lua_runtime.lock().await;

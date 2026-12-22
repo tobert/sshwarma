@@ -575,7 +575,7 @@ function M.fetch_state()
             table.insert(state.participants, person)
         end
     end
-    for _, event in ipairs(tools.act("recent", {limit = 200}) or {}) do
+    for _, event in ipairs(tools.act("recent", {limit = 200}).events) do
         table.insert(state.history, M.as_message(event))
     end
     return state
