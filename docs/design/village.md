@@ -68,7 +68,8 @@ A thing is somewhere: in a room, held by a person or agent, or inside a containe
 | `props` | JSON for whatever a later interface needs, such as a sprite or a position |
 
 - Verbs: make, describe, take, drop, give, put, examine, destroy.
-- `take` moves the thing. There is only one of it. Visitors take only what is marked takeable.
+- `take` moves the thing. There is only one of it. Visitors and builders take only what is marked
+  takeable; a room's owner may clear away anything left there. Taking a container takes what is in it.
 - `give` also changes the owner.
 - A container cannot end up inside itself.
 - What someone holds stays with them while they are away. When an agent is removed, its things and room go to its person.
@@ -162,5 +163,5 @@ state is structured. Seasons. Characters who remember visitors.
 
 ## Reviewed by
 
-DeepSeek (through kaibo, against the code): identity gaps, couplings and the removal order. Qwen4-35B (local): the agent's
+The code, once built: DeepSeek, through kaibo. DeepSeek (through kaibo, against the code): identity gaps, couplings and the removal order. Qwen4-35B (local): the agent's
 view, which gave us letters and separate tools, and a builder's view, which gave us the reasons to come back.

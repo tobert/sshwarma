@@ -114,7 +114,12 @@ fn tools() -> Vec<Tool> {
             "additionalProperties": false
         })),
     )
-    .annotate(ToolAnnotations::new().read_only(true).open_world(false));
+    .annotate(
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(false)
+            .open_world(false),
+    );
     actions.chain([wait]).collect()
 }
 

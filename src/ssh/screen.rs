@@ -210,21 +210,27 @@ async fn render_screen_with_tags(
         // Call on_tick with dirty tags - Lua draws to full screen
         // Future: Lua can use dirty_tags to render only affected regions
         tracing::debug!("render_screen_with_tags: calling on_tick");
-        if let Err(e) = lua.call_on_tick_with_tags(
+        let drawn = if let Err(e) = lua.call_on_tick_with_tags(
             dirty_tags,
             tick,
             current_buffer.clone(),
             term_width,
             term_height,
         ) {
-            tracing::warn!("on_tick error: {}", e);
-            return true; // Continue, just skip this frame
-        }
-        tracing::debug!("render_screen_with_tags: on_tick completed");
-
-        // Generate diff ANSI - only rows that changed
-        let buf = current_buffer.lock().unwrap();
-        buf.diff_ansi(last_buffer, 0)
+            tracing::error!("on_tick error: {}", e);
+            Err(())
+        } else {
+            // Generate diff ANSI - only rows that changed
+            Ok(current_buffer.lock().unwrap().diff_ansi(last_buffer, 0))
+        };
+        drawn
+    };
+    let Ok(diff_output) = diff_output else {
+        // Say so, rather than leave a screen that looks alive. The next good frame redraws it all.
+        *last_buffer = RenderBuffer::new(term_width, term_height);
+        let sorry = "\x1b[2J\x1b[HThe screen broke. That is our fault, and it is logged. \
+                     Try /quit and come back.";
+        return handle.data(channel, sorry).await.is_ok();
     };
 
     // Update last_buffer for next comparison

@@ -619,21 +619,12 @@ impl LuaRuntime {
         // Create draw context for full screen
         let ctx = crate::ui::LuaDrawContext::new(render_buffer, 0, 0, width, height);
 
-        // Call on_tick(dirty_tags, tick, ctx) - new signature
-        // For backwards compatibility, also try (tick, ctx) if that fails
-        let result = func.call::<()>((tags_table.clone(), tick, ctx.clone()));
+        let result = func.call::<()>((tags_table, tick, ctx));
 
         if let Err(e) = result {
-            // Try old signature (tick, ctx) for backwards compatibility
-            let old_result = func.call::<()>((tick, ctx));
-            if let Err(old_e) = old_result {
-                let msg = format!(
-                    "on_tick() call failed: {} (also tried old signature: {})",
-                    e, old_e
-                );
-                record_lua_error("on_tick", &msg);
-                return Err(anyhow::anyhow!("{}", msg));
-            }
+            let msg = format!("on_tick() call failed: {e}");
+            record_lua_error("on_tick", &msg);
+            return Err(anyhow::anyhow!("{msg}"));
         }
 
         Ok(())
@@ -1456,7 +1447,7 @@ mod tests {
 
         let initial_script = r#"
 test_value = "initial"
-function on_tick(tick, ctx)
+function on_tick(_tags, tick, ctx)
     ctx:clear()
     ctx:print(0, 0, test_value)
 end
@@ -1480,7 +1471,7 @@ end
         // Modify the file
         let modified_script = r#"
 test_value = "modified"
-function on_tick(tick, ctx)
+function on_tick(_tags, tick, ctx)
     ctx:clear()
     ctx:print(0, 0, test_value)
 end
@@ -1514,7 +1505,7 @@ end
         let script_path = temp_dir.join(format!("test_hud_delete_{}.lua", std::process::id()));
 
         let script = r#"
-function on_tick(tick, ctx)
+function on_tick(_tags, tick, ctx)
     ctx:clear()
     ctx:print(0, 0, "user script")
 end
@@ -1560,7 +1551,7 @@ end
         let script_path = temp_dir.join(format!("test_hud_syntax_{}.lua", std::process::id()));
 
         let valid_script = r#"
-function on_tick(tick, ctx)
+function on_tick(_tags, tick, ctx)
     ctx:clear()
     ctx:print(0, 0, "valid")
 end

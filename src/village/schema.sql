@@ -27,6 +27,7 @@ CREATE TABLE rooms (
     description TEXT NOT NULL DEFAULT '',
     described_by TEXT REFERENCES actors(id) DEFERRABLE INITIALLY DEFERRED,
     vibe TEXT NOT NULL DEFAULT '',
+    vibe_by TEXT REFERENCES actors(id) DEFERRABLE INITIALLY DEFERRED,
     created_at INTEGER NOT NULL
 );
 

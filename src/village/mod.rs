@@ -21,7 +21,7 @@ use serde::Serialize;
 pub use keys::{fingerprint, parse_public_keys, Account, KeyInfo, KeysAdded};
 
 /// The last of these numbers to use the older tables was 106
-const SCHEMA_VERSION: i32 = 200;
+const SCHEMA_VERSION: i32 = 201;
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// Where everyone's front door leads
@@ -113,8 +113,8 @@ pub struct Place {
     pub owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<Written>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub vibe: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibe: Option<Written>,
     /// Direction to room name
     pub exits: BTreeMap<String, String>,
     pub things: Vec<String>,
@@ -154,7 +154,8 @@ pub struct News {
 pub struct RoomInfo {
     pub name: String,
     pub owner: Option<String>,
-    pub vibe: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibe: Option<Written>,
 }
 
 /// Fields to change. None leaves a field as it is.
@@ -192,6 +193,7 @@ struct Room {
     description: String,
     described_by: Option<String>,
     vibe: String,
+    vibe_by: Option<String>,
 }
 
 impl Village {
@@ -275,14 +277,22 @@ impl Village {
     pub fn rooms(&self) -> Result<Vec<RoomInfo>> {
         let conn = self.conn()?;
         let mut query = conn.prepare(
-            "SELECT r.name, a.name, r.vibe FROM rooms r LEFT JOIN actors a ON a.id = r.owner_id
+            "SELECT r.name, a.name, r.vibe, coalesce(v.name, 'the village')
+             FROM rooms r LEFT JOIN actors a ON a.id = r.owner_id
+             LEFT JOIN actors v ON v.id = r.vibe_by
              ORDER BY r.owner_id IS NOT NULL, r.name",
         )?;
         let rooms = query.query_map([], |row| {
             Ok(RoomInfo {
                 name: row.get(0)?,
                 owner: row.get(1)?,
-                vibe: row.get(2)?,
+                vibe: match row.get::<_, String>(2)? {
+                    text if text.is_empty() => None,
+                    text => Some(Written {
+                        text,
+                        by: row.get(3)?,
+                    }),
+                },
             })
         })?;
         Ok(rooms.collect::<rusqlite::Result<_>>()?)
@@ -383,6 +393,9 @@ impl Village {
     pub fn write(&self, id: &str, to: &str, text: &str) -> Result<()> {
         self.act(id, |tx, me| {
             let to = actor_named(tx, to)?;
+            if to.id == me.id {
+                refuse!("letters are for others; to keep a note, make a thing");
+            }
             record(
                 tx,
                 me,
@@ -484,7 +497,8 @@ impl Village {
             let allowed = thing.takeable
                 || may_change_thing(tx, me, &thing)?
                 || held_by(tx, &thing)?.as_ref() == Some(&me.id)
-                || may_change_room(tx, me, &room(tx, &me.place_id)?)?;
+                // An owner may clear their room. A builder may not empty it.
+                || answers_for(tx, me, room(tx, &me.place_id)?.owner_id.as_deref())?;
             if !allowed {
                 refuse!("that is not for taking");
             }
@@ -586,8 +600,8 @@ impl Village {
             if let Some(vibe) = change.vibe {
                 let vibe = clean_or_empty("a vibe", vibe, MAX_NAME)?;
                 tx.execute(
-                    "UPDATE rooms SET vibe = ?2 WHERE id = ?1",
-                    params![here.id, vibe],
+                    "UPDATE rooms SET vibe = ?2, vibe_by = ?3 WHERE id = ?1",
+                    params![here.id, vibe, me.id],
                 )?;
             }
             record(tx, me, "change", "the room", None)?;
@@ -746,7 +760,7 @@ fn name_of(conn: &Connection, id: Option<&str>) -> Result<Option<String>> {
 
 fn room(conn: &Connection, id: &str) -> Result<Room> {
     conn.query_row(
-        "SELECT id, name, owner_id, description, described_by, vibe FROM rooms WHERE id = ?1",
+        "SELECT id, name, owner_id, description, described_by, vibe, vibe_by FROM rooms WHERE id = ?1",
         [id],
         |row| {
             Ok(Room {
@@ -756,6 +770,7 @@ fn room(conn: &Connection, id: &str) -> Result<Room> {
                 description: row.get(3)?,
                 described_by: row.get(4)?,
                 vibe: row.get(5)?,
+                vibe_by: row.get(6)?,
             })
         },
     )
@@ -800,15 +815,10 @@ fn destination(conn: &Connection, me: &Actor, to: &str) -> Result<String> {
     if let Some(id) = room_named(conn, to)? {
         return Ok(id);
     }
-    let ways: Vec<String> = exits(conn, &me.place_id)?.into_keys().collect();
+    // Without naming the exits: players name those, and a refusal is in our own voice
     refuse!(
-        "no way there. Exits here: {}. You can also go home, to {GREEN}, or to anyone's home by \
-         their name",
-        if ways.is_empty() {
-            "none".to_string()
-        } else {
-            ways.join(", ")
-        }
+        "no way there. look shows the exits. You can also go home, to {GREEN}, or to anyone's home \
+         by their name"
     )
 }
 
@@ -938,7 +948,7 @@ fn place(tx: &Transaction, me: &Actor) -> Result<Place> {
         you_may_change_it: may_change_room(tx, me, &here)?,
         room: here.name,
         room_id: here.id,
-        vibe: here.vibe,
+        vibe: written(tx, &here.vibe, here.vibe_by.as_deref())?,
     })
 }
 
@@ -1042,6 +1052,13 @@ fn clean_or_empty(what: &str, text: &str, max: usize) -> Result<String> {
         .any(|c| c.is_control() && (c != '\n' || max == MAX_NAME))
     {
         refuse!("{what} cannot contain control characters");
+    }
+    // Overrides and isolates can make text read as something else. Right-to-left letters are fine.
+    if text
+        .chars()
+        .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        refuse!("{what} cannot change the direction of the text around it");
     }
     Ok(text)
 }

@@ -131,17 +131,17 @@ end)
 -- Vibe snippet - first ~30 chars of room vibe
 bars.item("vibe_snippet", function(state, _width)
     local room = state.room or {}
-    local vibe = room.vibe or ""
+    local vibe = room.vibe and room.vibe.text or ""
     local C = M.colors
 
     if vibe == "" then
         return {}
     end
 
-    -- Truncate to ~35 chars with ellipsis
+    -- By characters, because half of one is not text
     local snippet = vibe
-    if #snippet > 35 then
-        snippet = snippet:sub(1, 32) .. "..."
+    if utf8.len(snippet) > 35 then
+        snippet = snippet:sub(1, utf8.offset(snippet, 33) - 1) .. "..."
     end
 
     return {
@@ -175,7 +175,7 @@ bars.item("exits_compass", function(state, _width)
     local exit_parts = {}
     for _, exit in ipairs(exits) do
         local dir = exit.direction or exit
-        local glyph = glyphs[dir:lower()] or dir:sub(1,1)
+        local glyph = glyphs[dir:lower()] or dir:sub(1, (utf8.offset(dir, 2) or #dir + 1) - 1)
         table.insert(exit_parts, glyph)
     end
 

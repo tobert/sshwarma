@@ -204,6 +204,17 @@ async fn two_people_talk_build_and_move() -> Result<()> {
     moss.leave_page().await?;
     moss.sees("anyone about?").await?;
 
+    // A paste larger than one read, and a vibe too long for the bar in letters of three bytes
+    let long = "灯".repeat(2000);
+    fern.enter("/go home", "Ferns, mostly.").await?;
+    fern.enter(&format!("/describe here: {long}"), "Done.")
+        .await?;
+    fern.enter(&format!("/vibe a{}", "灯".repeat(40)), "Vibe set")
+        .await?;
+    fern.enter("/door 北 the hill", "A door: 北").await?;
+    fern.enter("/describe here: Ferns, mostly.", "Done.")
+        .await?;
+
     // Things move, and rules come back as plain words
     fern.enter("/go fern", "Ferns, mostly.").await?;
     fern.enter("/make paper lantern: It hums.", "Made: paper lantern")
@@ -217,7 +228,7 @@ async fn two_people_talk_build_and_move() -> Result<()> {
         .await?;
     moss.enter("/take paper lantern", "Taken").await?;
     moss.enter("/look paper lantern", "It hums.").await?;
-    moss.enter("/go atlantis", "Exits here: out").await?;
+    moss.enter("/go atlantis", "no way there").await?;
 
     moss.enter("/write fern: Thank you!", "waiting for them")
         .await?;
@@ -409,6 +420,17 @@ async fn an_agent_and_a_person_share_the_world() -> Result<()> {
         assert!(names.contains(&name), "{names:?}");
     }
 
+    for tool in tools["tools"].as_array().unwrap() {
+        let reads = tool["annotations"]["readOnlyHint"] == true;
+        let name = tool["name"].as_str().unwrap();
+        // A client may repeat what only reads. News is told once.
+        assert_eq!(
+            reads,
+            ["look", "examine", "recent", "rooms"].contains(&name),
+            "{name}"
+        );
+    }
+
     // The first look says where you are and what to do about it
     let home = robin.call("look", json!({})).await?;
     assert_eq!(home["room"], "robin's room");
@@ -421,6 +443,8 @@ async fn an_agent_and_a_person_share_the_world() -> Result<()> {
         )
         .await?;
     assert_eq!(home["description"]["by"], "robin");
+    let home = robin.call("change", json!({"vibe": "snug"})).await?;
+    assert_eq!(home["vibe"], json!({"text": "snug", "by": "robin"}));
     assert!(home["hint"].is_null());
 
     let mut fern = Player::log_in(addr, &fern_key).await?;

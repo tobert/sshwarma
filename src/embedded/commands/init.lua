@@ -55,7 +55,7 @@ local function show_place(place)
         add("This is %s's.\n", place.owner)
     end
     if place.vibe then
-        add("Vibe: %s\n", place.vibe)
+        add("Vibe: %s\n", place.vibe.text)
     end
     if place.description then
         add("%s\n", written(place.description))
@@ -79,7 +79,8 @@ local function show_place(place)
     end
     table.sort(exits)
     add("\nExits:\n%s", #exits > 0 and table.concat(exits, "\n") or "  none")
-    page.show(place.room, table.concat(lines, "\n"))
+    -- "At", so that a room called "help" is not taken for that page
+    page.show("At " .. place.room, table.concat(lines, "\n"))
 end
 
 local function show_events(title, events, nothing)
@@ -202,7 +203,7 @@ handlers = {
             local inside = #seen.contains > 0 and table.concat(seen.contains, ", ") or "nothing"
             table.insert(lines, "Inside: " .. inside)
         end
-        page.show(seen.name, table.concat(lines, "\n\n"))
+        page.show("Look: " .. seen.name, table.concat(lines, "\n\n"))
     end,
     news = function()
         local news = act("news")
@@ -216,7 +217,7 @@ handlers = {
     rooms = function()
         local lines = {}
         for _, room in ipairs(act("rooms").rooms) do
-            table.insert(lines, room.vibe ~= "" and string.format("%s (%s)", room.name, room.vibe) or room.name)
+            table.insert(lines, room.vibe and string.format("%s (%s)", room.name, room.vibe.text) or room.name)
         end
         page.show("Rooms", table.concat(lines, "\n"))
     end,

@@ -19,7 +19,7 @@ type Run = Box<dyn Fn(&SharedState, &str, Value) -> Result<Value> + Send + Sync>
 pub struct Action {
     pub name: &'static str,
     pub about: &'static str,
-    /// Whether it can change what others see
+    /// Whether doing it again can matter
     pub changes_world: bool,
     /// JSON Schema of the arguments
     pub schema: Value,
@@ -189,7 +189,7 @@ pub static ACTIONS: LazyLock<Vec<Action>> = LazyLock::new(|| {
         ),
         action(
             "news",
-            false,
+            true, // It is told once, so asking twice is not the same as asking once
             "What happened since you last asked: letters, gifts, visits to your home, and what was said and done \
              around you. Each event is told once.",
             |s, me, _: Nothing| Ok(json!(s.village.news(me)?)),
