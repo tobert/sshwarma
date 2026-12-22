@@ -1,33 +1,34 @@
 # sshwarma - Coding Agent Context
 
 A small shared text world for friends and their agents, over SSH (port 2222). `docs/design/village.md` is the design and
-says what is being built next. Agents (MCP over SSH) and the world model are not built yet.
+says what is being built next. The world model is not built yet.
 
 ## Architecture Overview
 
 ```
-SSH (russh:2222) ──► handler ──► ops ──► World (memory) + SQLite
-                        │
-                Lua Runtime (mlua/Luau), one per session
-                - Screen rendering, input, slash commands
+SSH (russh:2222) ──► handler ──► Lua (one per session) ──► actions ──► village (SQLite)
+                                 screen, input, commands     by name     rules, events
 ```
 
-SSH keys are the only login. `sshwarma-admin` adds people and keys (`src/db/keys.rs`).
-Lua here is ours, for the terminal. Players do not get to run code on the server.
+- `src/village/` is the world and the only place that decides who may do what. Every change names its actor.
+  A `Refusal` is an answer for the player; any other error is our fault and is logged.
+- `src/actions.rs` lists everything a player can do. The terminal and MCP share it. Add new verbs there.
+- SSH keys are the only login. `sshwarma-admin` adds people, their agents and keys (`src/village/keys.rs`).
+- Lua here is ours, for the terminal. Players do not get to run code on the server.
 
 ## Source Layout
 
 ```
 src/
 ├── ssh/           # SSH handler, screen refresh, input
-├── db/            # SQLite: agents, keys, buffers, rows, rooms
+├── village/       # The world: schema.sql, rules, keys, the founding text
+├── actions.rs     # What a player can do, by name, with argument schemas
 ├── lua/           # LuaRuntime, tools API, dirty tracking, hot reload
 ├── ui/            # RenderBuffer, DrawContext (Rust side)
 ├── embedded/      # Lua source (see below)
 ├── bin/           # sshwarma-admin, sshtest
 ├── main.rs        # Entry point
-├── state.rs       # SharedState
-└── ops.rs         # Operations on the world, shared by every interface
+└── state.rs       # SharedState, and who is connected
 tests/ssh.rs       # Real SSH clients against a real server
 ```
 
@@ -87,12 +88,6 @@ table.insert(lines, (chunk:gsub("%s+$", "")))
 - Rich types over primitives (newtypes for IDs)
 - Comments explain "why", not "what"
 
-**Async/blocking**: Wrap blocking locks in async contexts:
-```rust
-// GOOD: block_in_place prevents panics on blocking writes
-let world = tokio::task::block_in_place(|| self.state.world.blocking_write());
-```
-
 ### Version Control
 
 **Commit workflow:**
@@ -123,8 +118,8 @@ Everything our Lua can ask of Rust is in `tools.*`, defined in `src/lua/tools.rs
 
 | Category | Functions |
 |----------|-----------|
-| State | `look`, `who`, `status`, `exits`, `vibe`, `session`, `rooms`, `current_user`, `history` |
-| World | `join`, `go`, `create`, `dig`, `set_vibe` |
+| World | `act(name, args)` does any action in `src/actions.rs` and returns its result, or nil and why not |
+| Session | `me` |
 | Input | `input`, `set_input`, `set_cursor_pos` |
 | Display | `mark_dirty`, `display_width`, `notify`, `clear_notifications` |
 | Logging | `log_info`, `log_warn`, `log_error`, `log_debug` |
@@ -133,9 +128,8 @@ Everything our Lua can ask of Rust is in `tools.*`, defined in `src/lua/tools.rs
 
 ### Adding a Slash Command
 
-1. Create handler in `src/embedded/commands/mycommand.lua`
-2. Register in `src/embedded/commands/init.lua`
-3. Add help in `src/embedded/help/mycommand.md`
+1. Add a handler and a help line in `src/embedded/commands/init.lua`
+2. Add it to `test_every_command_runs` in `src/lua/mod.rs`
 
 ### Adding a Lua API Function
 

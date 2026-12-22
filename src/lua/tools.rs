@@ -3,17 +3,17 @@
 use crate::lua::context::{build_notifications_table, NotificationLevel, PendingNotification};
 use crate::lua::dirty::DirtyState;
 use crate::state::SharedState;
-use crate::status::{Status, StatusTracker};
-use mlua::{Lua, Result as LuaResult, Value};
+use crate::village::Refusal;
+use mlua::serde::SerializeOptions;
+use mlua::{Lua, LuaSerdeExt, Result as LuaResult, Value};
 use std::sync::Arc;
 
-/// Who this session is and where they are. Names are looked up when shown.
+/// Whose session this is
 #[derive(Clone)]
-pub struct SessionContext {
-    /// Agent UUID from agents table
-    pub agent_id: String,
-    /// Current room ID (UUID from rooms table, None if in lobby)
-    pub room_id: Option<String>,
+pub struct Session {
+    pub state: Arc<SharedState>,
+    pub actor_id: String,
+    pub started: std::time::Instant,
 }
 
 /// Current input line state for Lua rendering
@@ -37,14 +37,10 @@ pub struct InputState {
 /// spawned tasks (required for russh's Send+Sync handler bounds).
 #[derive(Clone)]
 pub struct LuaToolState {
-    /// Participant status tracker (thinking, running tool, etc.)
-    status_tracker: Arc<StatusTracker>,
     /// Pending notifications queue (Rust adds, Lua drains)
     pending_notifications: Arc<std::sync::RwLock<Vec<PendingNotification>>>,
-    /// Shared application state for extended data access (world, ledger, etc.)
-    shared_state: Arc<std::sync::RwLock<Option<Arc<SharedState>>>>,
-    /// Session context (user, model, room) for wrap operations
-    session_context: Arc<std::sync::RwLock<Option<SessionContext>>>,
+    /// None until someone has logged in
+    session: Arc<std::sync::RwLock<Option<Session>>>,
     /// Current input line state (for Lua to render)
     input_state: Arc<std::sync::RwLock<InputState>>,
     /// Tag-based dirty tracking for partial screen updates
@@ -56,10 +52,8 @@ impl LuaToolState {
     /// Create a new tool state
     pub fn new() -> Self {
         Self {
-            status_tracker: Arc::new(StatusTracker::new()),
             pending_notifications: Arc::new(std::sync::RwLock::new(Vec::new())),
-            shared_state: Arc::new(std::sync::RwLock::new(None)),
-            session_context: Arc::new(std::sync::RwLock::new(None)),
+            session: Arc::default(),
             input_state: Arc::new(std::sync::RwLock::new(InputState::default())),
             dirty: Arc::new(DirtyState::new()),
         }
@@ -108,22 +102,6 @@ impl LuaToolState {
         }
     }
 
-    /// Get the status tracker
-    pub fn status_tracker(&self) -> &Arc<StatusTracker> {
-        &self.status_tracker
-    }
-
-    /// Set a participant's status
-    pub fn set_status(&self, name: &str, status: Status) {
-        self.status_tracker.set(name, status);
-        self.mark_dirty("status");
-    }
-
-    /// Get a participant's status
-    pub fn get_status(&self, name: &str) -> Status {
-        self.status_tracker.get(name)
-    }
-
     /// Push a notification to the queue
     pub fn push_notification(&self, message: String, ttl_ms: i64) {
         self.push_notification_with_level(message, ttl_ms, NotificationLevel::Info);
@@ -156,68 +134,15 @@ impl LuaToolState {
             .unwrap_or_default()
     }
 
-    /// Set the shared state for extended data access
-    ///
-    /// Call this before wrap operations that need access to world, ledger, etc.
-    pub fn set_shared_state(&self, state: Option<Arc<SharedState>>) {
-        if let Ok(mut guard) = self.shared_state.write() {
-            *guard = state;
+    pub fn set_session(&self, session: Session) {
+        if let Ok(mut guard) = self.session.write() {
+            *guard = Some(session);
         }
-    }
-
-    /// Get a clone of the shared state if set
-    pub fn shared_state(&self) -> Option<Arc<SharedState>> {
-        self.shared_state
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
-    }
-
-    /// Set the session context for wrap operations
-    pub fn set_session_context(&self, ctx: Option<SessionContext>) {
-        if let Ok(mut guard) = self.session_context.write() {
-            let room_id = ctx.as_ref().and_then(|c| c.room_id.clone());
-            tracing::info!(?room_id, "set_session_context");
-            *guard = ctx;
-        }
-        // Room/context change affects all regions
         self.dirty.mark_many(["status", "chat", "input"]);
     }
 
-    /// Get the current room name by looking up room_id in the database
-    pub fn current_room_name(&self) -> Option<String> {
-        let room_id = self.session_context()?.room_id.clone()?;
-        let shared = self.shared_state()?;
-        shared.db.get_room(&room_id).ok().flatten().map(|r| r.name)
-    }
-
-    /// Get the current agent name by looking up agent_id in the database
-    pub fn current_agent_name(&self) -> Option<String> {
-        let agent_id = self.session_context()?.agent_id.clone();
-        let shared = self.shared_state()?;
-        shared
-            .db
-            .get_agent(&agent_id)
-            .ok()
-            .flatten()
-            .map(|a| a.name)
-    }
-
-    /// Get a clone of the session context if set
-    pub fn session_context(&self) -> Option<SessionContext> {
-        let ctx = self
-            .session_context
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone());
-        let room_id = ctx.as_ref().and_then(|c| c.room_id.clone());
-        tracing::debug!(?room_id, "session_context read");
-        ctx
-    }
-
-    /// Clear the session context (cleanup after wrap operations)
-    pub fn clear_session_context(&self) {
-        self.set_session_context(None);
+    pub fn session(&self) -> Option<Session> {
+        self.session.read().ok().and_then(|guard| guard.clone())
     }
 }
 
@@ -229,11 +154,7 @@ impl Default for LuaToolState {
 
 /// Register all tool functions in the Lua state
 ///
-/// Creates a global `tools` table with:
-/// - `tools.clear_notifications()` - drains pending notifications
-/// - `tools.cached(key)` - reads from cache
-///
-/// For HUD state, use `sshwarma.call("status")` instead.
+/// Creates the global `tools` table.
 pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
     let tools = lua.create_table()?;
 
@@ -275,211 +196,59 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
     };
     tools.set("notify", notify_fn)?;
 
-    // Room/participant tools (query live data from session_context, shared_state, status_tracker)
-
-    // tools.look() -> room summary
-    let look_fn = {
+    // tools.act(name, args) -> result, or nil and why not
+    // Do anything a player can do, as this session's player. See src/actions.rs.
+    let act_fn = {
         let state = state.clone();
-        lua.create_function(move |lua, ()| {
-            let result = lua.create_table()?;
-
-            // Get room_id from session context, then look up room name
-            let room_id = state.session_context().and_then(|ctx| ctx.room_id.clone());
-            let Some(shared) = state.shared_state() else {
-                result.set("room", Value::Nil)?;
-                return Ok(result);
+        lua.create_function(move |lua, (name, args): (String, Option<Value>)| {
+            let Some(session) = state.session() else {
+                return Ok((Value::Nil, Some("not logged in".to_string())));
             };
-            let room_name = room_id
-                .and_then(|id| shared.db.get_room(&id).ok().flatten())
-                .map(|r| r.name);
-
-            if let Some(ref room) = room_name {
-                result.set("room", room.clone())?;
-            } else {
-                result.set("room", Value::Nil)?;
-                return Ok(result);
-            }
-
-            let room_name = room_name.unwrap();
-
-            // Get room from world
-            {
-                let world = tokio::task::block_in_place(|| shared.world.blocking_read());
-                if let Some(room) = world.get_room(&room_name) {
-                    // Description
-                    if let Some(ref desc) = room.description {
-                        result.set("description", desc.clone())?;
-                    } else {
-                        result.set("description", Value::Nil)?;
-                    }
-
-                    // Users array
-                    let users_table = lua.create_table()?;
-                    for (i, user) in room.users().iter().enumerate() {
-                        users_table.set(i + 1, user.clone())?;
-                    }
-                    result.set("users", users_table)?;
-                }
-            }
-
-            // Get vibe from DB
-            let vibe = shared.db.get_vibe(&room_name).ok().flatten();
-            if let Some(v) = vibe {
-                result.set("vibe", v)?;
-            } else {
-                result.set("vibe", Value::Nil)?;
-            }
-
-            // Get exits from DB
-            let exits = shared.db.get_exits(&room_name).unwrap_or_default();
-            let exits_table = lua.create_table()?;
-            for (dir, dest) in exits {
-                exits_table.set(dir, dest)?;
-            }
-            result.set("exits", exits_table)?;
-
-            Ok(result)
-        })?
-    };
-    tools.set("look", look_fn)?;
-
-    // tools.status() -> {room = {name, vibe}, exits, participants} for the status bars
-    let status_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, ()| {
-            let result = lua.create_table()?;
-            let (Some(shared), Some(name)) = (state.shared_state(), state.current_room_name())
-            else {
-                return Ok(result);
+            let args = match args {
+                Some(args) => lua.from_value(args)?,
+                None => serde_json::json!({}),
             };
-
-            let room = lua.create_table()?;
-            room.set("name", name.as_str())?;
-            room.set(
-                "vibe",
-                shared.db.get_vibe(&name).map_err(mlua::Error::external)?,
-            )?;
-            result.set("room", room)?;
-            result.set(
-                "exits",
-                shared.db.get_exits(&name).map_err(mlua::Error::external)?,
-            )?;
-
-            let participants = lua.create_table()?;
-            let world = tokio::task::block_in_place(|| shared.world.blocking_read());
-            for user in world.get_room(&name).map(|r| r.users()).unwrap_or_default() {
-                let status = state.get_status(&user);
-                let entry = lua.create_table()?;
-                entry.set("name", user.as_str())?;
-                entry.set("status", status.text())?;
-                entry.set("active", status.is_active())?;
-                participants.push(entry)?;
-            }
-            result.set("participants", participants)?;
-            Ok(result)
-        })?
-    };
-    tools.set("status", status_fn)?;
-
-    // tools.who() -> participant list with status
-    let who_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, ()| {
-            let list = lua.create_table()?;
-            let mut idx = 1;
-
-            // Get room name from session context
-            let room_name = state.current_room_name();
-
-            if let Some(shared) = state.shared_state() {
-                // Get users from room
-                if let Some(ref room) = room_name {
-                    let world = tokio::task::block_in_place(|| shared.world.blocking_read());
-                    if let Some(room_data) = world.get_room(room) {
-                        for user in room_data.users() {
-                            let entry = lua.create_table()?;
-                            entry.set("name", user.clone())?;
-                            entry.set("is_model", false)?;
-                            let status = state.get_status(&user);
-                            entry.set("status", status.text())?;
-                            entry.set("glyph", status.glyph())?;
-                            list.set(idx, entry)?;
-                            idx += 1;
-                        }
+            match crate::actions::perform(&session.state, &session.actor_id, &name, args) {
+                Ok(result) => {
+                    let options = SerializeOptions::new()
+                        .serialize_none_to_null(false)
+                        .serialize_unit_to_null(false);
+                    Ok((lua.to_value_with(&result, options)?, None))
+                }
+                Err(err) => match err.downcast_ref::<Refusal>() {
+                    Some(Refusal(why)) => Ok((Value::Nil, Some(why.clone()))),
+                    None => {
+                        tracing::error!(action = %name, "action failed: {err:#}");
+                        Ok((Value::Nil, Some("something broke on our side".to_string())))
                     }
-                }
+                },
             }
-
-            Ok(list)
         })?
     };
-    tools.set("who", who_fn)?;
+    tools.set("act", act_fn)?;
 
-    // tools.exits() -> direction to destination map
-    let exits_fn = {
+    // tools.me() -> {name, minutes, news}, or nil before login
+    let me_fn = {
         let state = state.clone();
         lua.create_function(move |lua, ()| {
-            let map = lua.create_table()?;
-
-            // Get room name from session context
-            let room_name = state.current_room_name();
-
-            if let (Some(shared), Some(room)) = (state.shared_state(), room_name) {
-                let exits = shared.db.get_exits(&room).unwrap_or_default();
-                for (dir, dest) in exits {
-                    map.set(dir, dest)?;
-                }
-            }
-
-            Ok(map)
+            let Some(session) = state.session() else {
+                return Ok(None);
+            };
+            let village = &session.state.village;
+            let me = lua.create_table()?;
+            let actor = village
+                .actor(&session.actor_id)
+                .map_err(mlua::Error::external)?;
+            let news = village
+                .unread(&session.actor_id)
+                .map_err(mlua::Error::external)?;
+            me.set("name", actor.name)?;
+            me.set("minutes", session.started.elapsed().as_secs() / 60)?;
+            me.set("news", news)?;
+            Ok(Some(me))
         })?
     };
-    tools.set("exits", exits_fn)?;
-
-    // tools.vibe() -> string or nil
-    let vibe_fn = {
-        let state = state.clone();
-        lua.create_function(move |_lua, ()| {
-            // Get room name from session context
-            let room_name = state.current_room_name();
-
-            if let (Some(shared), Some(room)) = (state.shared_state(), room_name) {
-                Ok(shared.db.get_vibe(&room).ok().flatten())
-            } else {
-                Ok(None)
-            }
-        })?
-    };
-    tools.set("vibe", vibe_fn)?;
-
-    // tools.session() -> session info including username and room_name
-    let session_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, ()| {
-            let result = lua.create_table()?;
-            let tracker = state.status_tracker();
-            result.set("start_ms", tracker.session_start().timestamp_millis())?;
-            result.set("duration", tracker.duration_string())?;
-            // Spinner frame: tick-based, advances every 100ms
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            let spinner_frame = ((now / 100) % 10) as u8;
-            result.set("spinner_frame", spinner_frame)?;
-
-            // Add session context (agent_id, room_id)
-            if let Some(ctx) = state.session_context() {
-                result.set("agent_id", ctx.agent_id.clone())?;
-                if let Some(ref room_id) = ctx.room_id {
-                    result.set("room_id", room_id.clone())?;
-                }
-            }
-
-            Ok(result)
-        })?
-    };
-    tools.set("session", session_fn)?;
+    tools.set("me", me_fn)?;
 
     // tools.input() -> {text, cursor, prompt}
     let input_fn = {
@@ -532,87 +301,6 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
         })?
     };
     tools.set("mark_dirty", mark_dirty_fn)?;
-
-    // Extended data tools (require SharedState)
-
-    // tools.history([limit]) -> [{author, content, timestamp, row_id}], oldest first
-    let history_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, limit: Option<usize>| {
-            let list = lua.create_table()?;
-            let (Some(shared), Some(room)) = (state.shared_state(), state.current_room_name())
-            else {
-                return Ok(list);
-            };
-            let db = &shared.db;
-            let rows = db
-                .get_or_create_room_buffer(&room)
-                .and_then(|buffer| db.list_recent_buffer_rows(&buffer.id, limit.unwrap_or(30)))
-                .map_err(mlua::Error::external)?;
-
-            for db_row in rows {
-                if db_row.ephemeral || !db_row.content_method.starts_with("message.") {
-                    continue;
-                }
-                let author = match &db_row.source_agent_id {
-                    Some(id) => db
-                        .get_agent(id)
-                        .map_err(mlua::Error::external)?
-                        .map(|a| a.name),
-                    None => None,
-                };
-                let row = lua.create_table()?;
-                row.set("author", author.unwrap_or_else(|| "system".to_string()))?;
-                row.set("content", db_row.content)?;
-                row.set("timestamp", db_row.created_at)?;
-                row.set("row_id", db_row.id)?;
-                list.push(row)?;
-            }
-            Ok(list)
-        })?
-    };
-    tools.set("history", history_fn)?;
-
-    // tools.rooms() -> [{name, user_count, model_count, description}]
-    let rooms_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, ()| {
-            let list = lua.create_table()?;
-
-            if let Some(shared) = state.shared_state() {
-                let world = tokio::task::block_in_place(|| shared.world.blocking_read());
-                for (idx, (name, room)) in (1..).zip(world.rooms.iter()) {
-                    let row = lua.create_table()?;
-                    row.set("name", name.clone())?;
-                    row.set("user_count", room.users().len())?;
-                    if let Some(ref desc) = room.description {
-                        row.set("description", desc.clone())?;
-                    }
-                    list.set(idx, row)?;
-                }
-            }
-
-            Ok(list)
-        })?
-    };
-    tools.set("rooms", rooms_fn)?;
-
-    // tools.current_user() -> {name} or nil
-    let current_user_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, ()| {
-            if let Some(name) = state.current_agent_name() {
-                let result = lua.create_table()?;
-                result.set("name", name)?;
-                Ok(Value::Table(result))
-            } else {
-                Ok(Value::Nil)
-            }
-        })?
-    };
-    tools.set("current_user", current_user_fn)?;
-
-    // Utility tools
 
     // tools.display_width(text) -> int
     // Returns terminal display width of text
@@ -684,412 +372,6 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
     })?;
     tools.set("log_debug", log_debug_fn)?;
 
-    // =========================================================================
-    // Command Operations (structured data, not formatted strings)
-    // =========================================================================
-
-    // tools.join(room_name) -> {success, room, error}
-    let join_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, room_name: String| {
-            let result = lua.create_table()?;
-
-            let shared = match state.shared_state() {
-                Some(s) => s,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "no shared state")?;
-                    return Ok(result);
-                }
-            };
-
-            let session = match state.session_context() {
-                Some(s) => s,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "no session context")?;
-                    return Ok(result);
-                }
-            };
-
-            // Look up agent name from agent_id
-            let agent_name = match shared.db.get_agent(&session.agent_id).ok().flatten() {
-                Some(a) => a.name,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "agent not found")?;
-                    return Ok(result);
-                }
-            };
-
-            // Look up current room name from room_id
-            let current_room_name = session
-                .room_id
-                .as_ref()
-                .and_then(|id| shared.db.get_room(id).ok().flatten())
-                .map(|r| r.name);
-
-            // Use ops::join
-            match tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(crate::ops::join(
-                    &shared,
-                    &agent_name,
-                    current_room_name.as_deref(),
-                    &room_name,
-                ))
-            }) {
-                Ok(room_summary) => {
-                    // Look up room_id from room_name
-                    let room_id = shared
-                        .db
-                        .get_room_by_name(&room_name)
-                        .ok()
-                        .flatten()
-                        .map(|r| r.id);
-
-                    // Update session context with new room
-                    state.set_session_context(Some(crate::lua::SessionContext {
-                        agent_id: session.agent_id.clone(),
-                        room_id,
-                    }));
-
-                    result.set("success", true)?;
-                    let room_table = lua.create_table()?;
-                    room_table.set("name", room_summary.name)?;
-                    if let Some(desc) = room_summary.description {
-                        room_table.set("description", desc)?;
-                    }
-                    if let Some(vibe) = room_summary.vibe {
-                        room_table.set("vibe", vibe)?;
-                    }
-                    let users_table = lua.create_table()?;
-                    for (i, user) in room_summary.users.iter().enumerate() {
-                        users_table.set(i + 1, user.clone())?;
-                    }
-                    room_table.set("users", users_table)?;
-                    result.set("room", room_table)?;
-                }
-                Err(e) => {
-                    result.set("success", false)?;
-                    result.set("error", e.to_string())?;
-                }
-            }
-
-            Ok(result)
-        })?
-    };
-    tools.set("join", join_fn)?;
-
-    // tools.create(room_name, description?) -> {success, room, error}
-    let create_fn = {
-        let state = state.clone();
-        lua.create_function(
-            move |lua, (room_name, _description): (String, Option<String>)| {
-                let result = lua.create_table()?;
-
-                let shared = match state.shared_state() {
-                    Some(s) => s,
-                    None => {
-                        result.set("success", false)?;
-                        result.set("error", "no shared state")?;
-                        return Ok(result);
-                    }
-                };
-
-                let session = match state.session_context() {
-                    Some(s) => s,
-                    None => {
-                        result.set("success", false)?;
-                        result.set("error", "no session context")?;
-                        return Ok(result);
-                    }
-                };
-
-                // Look up agent name from agent_id
-                let agent_name = match shared.db.get_agent(&session.agent_id).ok().flatten() {
-                    Some(a) => a.name,
-                    None => {
-                        result.set("success", false)?;
-                        result.set("error", "agent not found")?;
-                        return Ok(result);
-                    }
-                };
-
-                // Look up current room name from room_id
-                let current_room_name = session
-                    .room_id
-                    .as_ref()
-                    .and_then(|id| shared.db.get_room(id).ok().flatten())
-                    .map(|r| r.name);
-
-                // Use ops::create_room
-                match tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(crate::ops::create_room(
-                        &shared,
-                        &agent_name,
-                        &room_name,
-                        current_room_name.as_deref(),
-                    ))
-                }) {
-                    Ok(room_summary) => {
-                        // Look up room_id from room_name
-                        let room_id = shared
-                            .db
-                            .get_room_by_name(&room_name)
-                            .ok()
-                            .flatten()
-                            .map(|r| r.id);
-
-                        // Update session context with new room (create auto-joins)
-                        state.set_session_context(Some(crate::lua::SessionContext {
-                            agent_id: session.agent_id.clone(),
-                            room_id,
-                        }));
-
-                        result.set("success", true)?;
-                        let room_table = lua.create_table()?;
-                        room_table.set("name", room_summary.name)?;
-                        result.set("room", room_table)?;
-                    }
-                    Err(e) => {
-                        result.set("success", false)?;
-                        result.set("error", e.to_string())?;
-                    }
-                }
-
-                Ok(result)
-            },
-        )?
-    };
-    tools.set("create", create_fn)?;
-
-    // tools.go(direction) -> {success, room, error}
-    let go_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, direction: String| {
-            let result = lua.create_table()?;
-
-            let shared = match state.shared_state() {
-                Some(s) => s,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "no shared state")?;
-                    return Ok(result);
-                }
-            };
-
-            let session = match state.session_context() {
-                Some(s) => s,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "no session context")?;
-                    return Ok(result);
-                }
-            };
-
-            // Look up agent name from agent_id
-            let agent_name = match shared.db.get_agent(&session.agent_id).ok().flatten() {
-                Some(a) => a.name,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "agent not found")?;
-                    return Ok(result);
-                }
-            };
-
-            // Look up room name from room_id
-            let room_name = match session
-                .room_id
-                .as_ref()
-                .and_then(|id| shared.db.get_room(id).ok().flatten())
-                .map(|r| r.name)
-            {
-                Some(r) => r,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "not in a room")?;
-                    return Ok(result);
-                }
-            };
-
-            // Use ops::go
-            match tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(crate::ops::go(
-                    &shared,
-                    &agent_name,
-                    &room_name,
-                    &direction,
-                ))
-            }) {
-                Ok(room_summary) => {
-                    // Look up room_id from room_name
-                    let room_id = shared
-                        .db
-                        .get_room_by_name(&room_summary.name)
-                        .ok()
-                        .flatten()
-                        .map(|r| r.id);
-
-                    // Update session context with new room
-                    state.set_session_context(Some(crate::lua::SessionContext {
-                        agent_id: session.agent_id.clone(),
-                        room_id,
-                    }));
-
-                    result.set("success", true)?;
-                    let room_table = lua.create_table()?;
-                    room_table.set("name", room_summary.name)?;
-                    if let Some(desc) = room_summary.description {
-                        room_table.set("description", desc)?;
-                    }
-                    if let Some(vibe) = room_summary.vibe {
-                        room_table.set("vibe", vibe)?;
-                    }
-                    result.set("room", room_table)?;
-                }
-                Err(e) => {
-                    result.set("success", false)?;
-                    result.set("error", e.to_string())?;
-                }
-            }
-
-            Ok(result)
-        })?
-    };
-    tools.set("go", go_fn)?;
-
-    // tools.dig(direction, target_room, bidirectional?) -> {success, reverse, error}
-    let dig_fn =
-        {
-            let state = state.clone();
-            lua.create_function(
-            move |lua, (direction, target_room, _bidirectional): (String, String, Option<bool>)| {
-                let result = lua.create_table()?;
-
-                let shared = match state.shared_state() {
-                    Some(s) => s,
-                    None => {
-                        result.set("success", false)?;
-                        result.set("error", "no shared state")?;
-                        return Ok(result);
-                    }
-                };
-
-                let session = match state.session_context() {
-                    Some(s) => s,
-                    None => {
-                        result.set("success", false)?;
-                        result.set("error", "no session context")?;
-                        return Ok(result);
-                    }
-                };
-
-                // Look up room name from room_id
-                let room_name = match session.room_id.as_ref()
-                    .and_then(|id| shared.db.get_room(id).ok().flatten())
-                    .map(|r| r.name)
-                {
-                    Some(r) => r,
-                    None => {
-                        result.set("success", false)?;
-                        result.set("error", "not in a room")?;
-                        return Ok(result);
-                    }
-                };
-
-                // Use ops::dig (always creates bidirectional)
-                match tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(crate::ops::dig(
-                        &shared,
-                        &room_name,
-                        &direction,
-                        &target_room,
-                    ))
-                }) {
-                    Ok(reverse) => {
-                        result.set("success", true)?;
-                        result.set("reverse", reverse)?;
-                    }
-                    Err(e) => {
-                        result.set("success", false)?;
-                        result.set("error", e.to_string())?;
-                    }
-                }
-
-                Ok(result)
-            },
-        )?
-        };
-    tools.set("dig", dig_fn)?;
-
-    // tools.set_vibe(text) -> {success, error}
-    let set_vibe_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, text: String| {
-            let result = lua.create_table()?;
-
-            let shared = match state.shared_state() {
-                Some(s) => s,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "no shared state")?;
-                    return Ok(result);
-                }
-            };
-
-            let session = match state.session_context() {
-                Some(s) => s,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "no session context")?;
-                    return Ok(result);
-                }
-            };
-
-            // Look up room name from room_id
-            let room_name = match session
-                .room_id
-                .as_ref()
-                .and_then(|id| shared.db.get_room(id).ok().flatten())
-                .map(|r| r.name)
-            {
-                Some(r) => r,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "not in a room")?;
-                    return Ok(result);
-                }
-            };
-
-            // Use ops::set_vibe
-            match tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(crate::ops::set_vibe(&shared, &room_name, &text))
-            }) {
-                Ok(()) => {
-                    result.set("success", true)?;
-                }
-                Err(e) => {
-                    result.set("success", false)?;
-                    result.set("error", e.to_string())?;
-                }
-            }
-
-            Ok(result)
-        })?
-    };
-    tools.set("set_vibe", set_vibe_fn)?;
-
-    // tools.prompts(target?) -> {prompts = [{name, content, priority}, ...]}
-
-    // =========================================================================
-    // DB Primitives (Phase 3) - Direct database access for Lua
-    // =========================================================================
-
-    // =========================================================================
-    // Room mutation primitives (for MCP tools)
-    // =========================================================================
-
     // Set as global
     lua.globals().set("tools", tools)?;
 
@@ -1144,90 +426,6 @@ pub fn lua_to_json(value: &Value) -> LuaResult<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-    use crate::db::Database;
-    use crate::lua::LuaReloadSender;
-    use crate::state::SharedState;
-    use crate::world::World;
-    use std::sync::Arc;
-    use tokio::sync::RwLock;
-
-    /// Reusable test fixture with real components (no mocks)
-    struct TestInstance {
-        shared_state: Arc<SharedState>,
-        #[allow(dead_code)]
-        db: Arc<Database>,
-        world: Arc<RwLock<World>>,
-    }
-
-    impl TestInstance {
-        fn new() -> anyhow::Result<Self> {
-            let db = Arc::new(Database::open(":memory:")?);
-
-            let world = Arc::new(RwLock::new(World::new()));
-
-            let shared_state = Arc::new(SharedState {
-                world: world.clone(),
-                db: db.clone(),
-                config: Config::default(),
-                lua_reload: LuaReloadSender::new(),
-            });
-
-            Ok(Self {
-                shared_state,
-                db,
-                world,
-            })
-        }
-        /// Create room with optional vibe
-        async fn create_room(&self, name: &str, vibe: Option<&str>) {
-            // Create in memory world
-            let mut world = self.world.write().await;
-            world.create_room(name.to_string());
-            if let Some(v) = vibe {
-                if let Some(room) = world.get_room_mut(name) {
-                    room.context.vibe = Some(v.to_string());
-                }
-            }
-            // Also create in database so room_id lookups work
-            drop(world);
-            let _ = self.db.create_room(name, None);
-        }
-
-        /// Add chat message to room's buffer
-        async fn add_message(&self, room: &str, sender: &str, content: &str) {
-            use crate::db::rows::Row;
-
-            // Get or create buffer
-            if let Ok(buffer) = self.db.get_or_create_room_buffer(room) {
-                // Get or create agent
-                if let Ok(agent) = self.db.get_or_create_human_agent(sender) {
-                    let mut row = Row::message(&buffer.id, &agent.id, content, false);
-                    let _ = self.db.append_row(&mut row);
-                }
-            }
-        }
-
-        /// Get a SessionContext for this instance
-        fn session_context(&self, room: &str) -> SessionContext {
-            let room_id = self.db.get_room_by_name(room).ok().flatten().map(|r| r.id);
-            // Get or create agent for test user
-            let agent_id = self
-                .db
-                .get_or_create_human_agent("testuser")
-                .map(|a| a.id)
-                .unwrap_or_else(|_| "testuser".to_string());
-            SessionContext { agent_id, room_id }
-        }
-
-        /// Create a configured LuaToolState with shared_state and session_context
-        fn lua_tool_state(&self, room: &str) -> LuaToolState {
-            let state = LuaToolState::new();
-            state.set_shared_state(Some(self.shared_state.clone()));
-            state.set_session_context(Some(self.session_context(room)));
-            state
-        }
-    }
 
     #[test]
     fn test_notification_queue() {
@@ -1320,140 +518,5 @@ mod tests {
             .expect("should get widths");
 
         println!("\n=== Bar Character Widths ===\n{}\n", result);
-    }
-
-    // =========================================================================
-    // Phase 3: Session Context Tool Tests
-    // =========================================================================
-
-    #[test]
-    fn test_current_user_without_context() {
-        let lua = Lua::new();
-        let state = LuaToolState::new();
-        register_tools(&lua, state).expect("should register tools");
-
-        lua.load(
-            r#"
-            local user = tools.current_user()
-            assert(user == nil, "no session context should return nil")
-        "#,
-        )
-        .exec()
-        .expect("current_user without context should return nil");
-    }
-
-    #[tokio::test]
-    async fn test_current_user_with_context() {
-        let instance = TestInstance::new().expect("should create instance");
-        instance.create_room("testroom", None).await;
-
-        let lua = Lua::new();
-        let state = LuaToolState::new();
-        state.set_shared_state(Some(instance.shared_state.clone()));
-        state.set_session_context(Some(instance.session_context("testroom")));
-        register_tools(&lua, state).expect("should register tools");
-
-        lua.load(
-            r#"
-            local user = tools.current_user()
-            assert(user ~= nil, "should have user")
-            assert(user.name == "testuser", "username should be testuser")
-        "#,
-        )
-        .exec()
-        .expect("current_user with context should work");
-    }
-
-    // =========================================================================
-    // Phase 4: SharedState Data Tool Tests
-    // =========================================================================
-
-    #[test]
-    fn test_history_without_shared_state() {
-        let lua = Lua::new();
-        let state = LuaToolState::new();
-        register_tools(&lua, state).expect("should register tools");
-
-        lua.load(
-            r#"
-            local messages = tools.history(10)
-            assert(#messages == 0, "no shared state should return empty list")
-        "#,
-        )
-        .exec()
-        .expect("history without shared state should return empty");
-    }
-
-    #[test]
-    fn test_history_with_shared_state() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let instance = TestInstance::new().expect("should create instance");
-
-        rt.block_on(async {
-            instance.create_room("testroom", Some("A test vibe")).await;
-            instance
-                .add_message("testroom", "alice", "Hello world")
-                .await;
-            instance.add_message("testroom", "bob", "Hi alice!").await;
-        });
-
-        let lua = Lua::new();
-        let state = instance.lua_tool_state("testroom");
-        register_tools(&lua, state).expect("should register tools");
-
-        lua.load(
-            r#"
-            local messages = tools.history(10)
-            assert(#messages == 2, "should have 2 messages, got " .. #messages)
-            assert(messages[1].author == "alice", "first author should be alice")
-            assert(messages[1].content == "Hello world", "first content")
-            assert(messages[2].author == "bob", "second author should be bob")
-        "#,
-        )
-        .exec()
-        .expect("history with shared state should work");
-    }
-
-    #[test]
-    fn test_rooms_without_shared_state() {
-        let lua = Lua::new();
-        let state = LuaToolState::new();
-        register_tools(&lua, state).expect("should register tools");
-
-        lua.load(
-            r#"
-            local rooms = tools.rooms()
-            assert(#rooms == 0, "no shared state should return empty list")
-        "#,
-        )
-        .exec()
-        .expect("rooms without shared state should return empty");
-    }
-
-    #[test]
-    fn test_rooms_with_shared_state() {
-        // Create instance synchronously using tokio runtime block
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let instance = TestInstance::new().expect("should create instance");
-
-        // Create rooms synchronously using blocking runtime
-        rt.block_on(async {
-            instance.create_room("room1", None).await;
-            instance.create_room("room2", Some("A vibey room")).await;
-        });
-
-        // Now run Lua test outside the async context
-        let lua = Lua::new();
-        let state = instance.lua_tool_state("room1");
-        register_tools(&lua, state).expect("should register tools");
-
-        lua.load(
-            r#"
-            local rooms = tools.rooms()
-            assert(#rooms == 2, "should have 2 rooms")
-        "#,
-        )
-        .exec()
-        .expect("rooms with shared state should work");
     }
 }

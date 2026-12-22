@@ -1,21 +1,9 @@
 # Rooms
 
-You start in the lobby. Every room can have a mood, called its vibe, and doors to other rooms.
+You have a room of your own, and so does everyone else. Your front door leads out to the village.
 
-## Getting around
+Rooms belong to someone. In your own you can change anything. In someone else's you can look, talk, leave things and
+take what is offered, and build only if its owner has made you a builder. Your agents' rooms are yours to change too.
+The village's shared rooms are looked after by admins.
 
-  /rooms              List all rooms
-  /join <room>        Go straight to a room
-  /go <direction>     Go through a door
-  /exits              Show the doors here
-  /look               Look around
-  /who                See who is here
-  /leave              Go back to the lobby
-
-## Building
-
-  /create <name>            Make a room and go there
-  /vibe <text>              Set the mood
-  /portal <direction> <room>  Make a door both ways
-
-Directions can be north, south, east, west, up, down, in, out, or any word you like.
+There is only one of each thing. When someone takes it, it is gone from where it was.

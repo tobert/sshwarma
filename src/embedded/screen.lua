@@ -78,7 +78,7 @@ bars.define("topbar", {
     position = "top",
     priority = 100,
     height = 1,
-    items = {"room_badge", "vibe_snippet", "spacer", "exits_compass", "world_stats"},
+    items = {"room_badge", "vibe_snippet", "spacer", "exits_compass", "news"},
     style = {bg = M.colors.topbar},
 })
 
@@ -87,7 +87,7 @@ bars.define("status", {
     position = "bottom",
     priority = 50,
     height = 1,
-    items = {"username", "spacer", "participants", "spinner", "duration", "mode_indicator"},
+    items = {"username", "spacer", "participants", "duration", "mode_indicator"},
     style = {bg = M.colors.status},
 })
 
@@ -106,7 +106,7 @@ bars.item("room_name", function(state, _width)
     local room = state.room or {}
     return {
         {text = "[", style = {fg = M.colors.dim, bg = M.colors.status}},
-        {text = room.name or "lobby", style = {fg = M.colors.system, bg = M.colors.status}},
+        {text = room.name or "nowhere", style = {fg = M.colors.system, bg = M.colors.status}},
         {text = "] ", style = {fg = M.colors.dim, bg = M.colors.status}},
     }
 end)
@@ -118,7 +118,7 @@ end)
 -- Room badge with accent background
 bars.item("room_badge", function(state, _width)
     local room = state.room or {}
-    local name = room.name or "lobby"
+    local name = room.name or "nowhere"
     local C = M.colors
     return {
         {text = " ⬢ ", style = {fg = C.cyan, bg = C.topbar2}},
@@ -185,21 +185,11 @@ bars.item("exits_compass", function(state, _width)
     return segs
 end)
 
--- World stats - total rooms
-bars.item("world_stats", function(_state, _width)
+-- Letters and happenings not read yet
+bars.item("news", function(state, _width)
     local C = M.colors
-    local rooms_list = tools and tools.rooms and tools.rooms() or {}
-    local room_count = #rooms_list
-
-    if room_count == 0 then
-        return {{text = " ", style = {bg = C.topbar2}}}
-    end
-
-    return {
-        {text = "🌐", style = {fg = C.purple, bg = C.topbar2}},
-        {text = tostring(room_count), style = {fg = C.purple, bg = C.topbar2}},
-        {text = " ", style = {bg = C.topbar2}},
-    }
+    local news = state.me and state.me.news or 0
+    return {{text = news > 0 and string.format("✉ %d ", news) or " ", style = {fg = C.orange, bg = C.topbar2}}}
 end)
 
 -- ==========================================================================
@@ -207,44 +197,15 @@ end)
 -- ==========================================================================
 
 -- Username with @ prefix - accented section
-bars.item("username", function(_state, _width)
+bars.item("username", function(state, _width)
     local C = M.colors
-    local user = tools and tools.current_user and tools.current_user()
-    local name = user and user.name or "?"
+    local name = state.me and state.me.name or "?"
 
     return {
         {text = " @", style = {fg = C.dim, bg = C.status2}},
         {text = name, style = {fg = C.self, bg = C.status2, bold = true}},
         {text = " ", style = {bg = C.status2}},
         {text = ARROW_RIGHT, style = {fg = C.status2, bg = C.status}},
-    }
-end)
-
--- Activity spinner - animated when someone here is thinking
-bars.item("spinner", function(state, _width)
-    local C = M.colors
-    local session = state.session or {}
-    local participants = state.participants or {}
-
-    local active = false
-    for _, p in ipairs(participants) do
-        active = active or p.active
-    end
-    if not active then
-        return {}
-    end
-
-    -- Spinner frames - braille dots animation
-    local frames = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-    local frame_idx = (session.spinner_frame or 0) % #frames + 1
-    local spinner = frames[frame_idx]
-
-    -- Cycle through colors for extra flair
-    local spinner_colors = {C.cyan, C.magenta, C.orange, C.green, C.pink}
-    local color_idx = math.floor((session.spinner_frame or 0) / 2) % #spinner_colors + 1
-
-    return {
-        {text = spinner .. " ", style = {fg = spinner_colors[color_idx], bg = C.status}},
     }
 end)
 
@@ -266,8 +227,8 @@ end)
 
 bars.item("duration", function(state, _width)
     local C = M.colors
-    local session = state.session or {}
-    local dur = session.duration or "0:00"
+    local minutes = state.me and state.me.minutes or 0
+    local dur = string.format("%d:%02d", math.floor(minutes / 60), minutes % 60)
     return {
         {text = " ⏱", style = {fg = C.dim, bg = C.status}},
         {text = dur, style = {fg = C.yellow, bg = C.status}},
@@ -292,7 +253,7 @@ end)
 
 bars.item("prompt", function(state, _width)
     local room = state.room or {}
-    local room_name = room.name or "lobby"
+    local room_name = room.name or "nowhere"
 
     if mode.is_normal() then
         return {{text = room_name .. "│", style = {fg = M.colors.dim}}}
@@ -427,7 +388,7 @@ function M.build_display_lines(messages, width, my_name)
         local nick_color = C.nick
         if author == my_name then
             nick_color = C.self
-        elseif author == "system" then
+        elseif author == "*" then
             nick_color = C.system
         end
 
@@ -518,12 +479,7 @@ Editing (Insert Mode):
   Ctrl+C        Clear and return to normal
 
 Commands:
-  /rooms        List available rooms
-  /join <room>  Enter a room
-  /leave        Return to lobby
-  /look         Room summary
-  /who          Who's in the room
-  /history [n]  Recent messages
+  /help         Everything you can do
 
 Press q to close this help.
 ]]
@@ -576,37 +532,52 @@ end
 -- Data Fetching
 -- ==========================================================================
 
-function M.fetch_state()
-    local state = {
-        room = {},
-        participants = {},
-        session = {},
-        history = {},
-        exits = {},
-    }
+--- How an event reads in the chat. The author is "*" for things that happened.
+local HAPPENED = {
+    arrive = "%s comes in",
+    leave = "%s leaves",
+    make = "%s makes: %s",
+    take = "%s takes: %s",
+    drop = "%s puts down: %s",
+    give = "%s gives away: %s",
+    put = "%s puts away: %s",
+    change = "%s changes: %s",
+    destroy = "%s destroys: %s",
+}
 
-    local ok, status = pcall(function()
-        return tools and tools.status and tools.status()
-    end)
-
-    if ok and status then
-        state.room = status.room or {}
-        state.participants = status.participants or {}
-        state.exits = status.exits or {}
+function M.as_message(event)
+    if event.kind == "say" then
+        return {author = event.by, content = event.text, timestamp = event.at}
     end
+    local happened = HAPPENED[event.kind] or ("%s: " .. event.kind)
+    return {
+        author = "*",
+        content = string.format(happened, event.by, event.text or ""),
+        timestamp = event.at,
+    }
+end
 
-    -- Merge session data from tools.session() for spinner_frame etc
-    local session_ok, session_data = pcall(function()
-        return tools and tools.session and tools.session()
-    end)
-    if session_ok and session_data then
-        for k, v in pairs(session_data) do
-            state.session[k] = v
+function M.fetch_state()
+    local place = tools.act("look")
+    local state = {me = tools.me() or {}, room = {}, exits = {}, participants = {}, history = {}}
+    if not place then
+        return state
+    end
+    state.room = {name = place.room, vibe = place.vibe}
+    for direction in pairs(place.exits) do
+        table.insert(state.exits, direction)
+    end
+    table.sort(state.exits)
+    -- You, and everyone else here who is connected
+    state.participants = {state.me}
+    for _, person in ipairs(place.people) do
+        if person.awake then
+            table.insert(state.participants, person)
         end
     end
-
-    state.history = (tools and tools.history and tools.history(100)) or {}
-
+    for _, event in ipairs(tools.act("recent", {limit = 200}) or {}) do
+        table.insert(state.history, M.as_message(event))
+    end
     return state
 end
 
@@ -661,13 +632,6 @@ function on_tick(dirty_tags, tick, ctx)
         if name ~= "content" then
             local bar_def = bars.get(name)
             if bar_def then
-                -- Debug: log bar positions
-                if tools and tools.log_info then
-                    tools.log_info(string.format(
-                        "render bar %s: row=%d (0-idx=%d) h=%d ctx.h=%d",
-                        name, info.row, info.row - 1, info.height, ctx.h
-                    ))
-                end
                 local bar_ctx = ctx:sub(0, info.row - 1, ctx.w, info.height)
                 bars.render(bar_ctx, bar_def, state)
             end
@@ -685,8 +649,7 @@ function on_tick(dirty_tags, tick, ctx)
         local current_page = pages.current_name()
 
         if current_page == "chat" then
-            local current_user = tools.current_user and tools.current_user()
-            local my_name = current_user and current_user.name or ""
+            local my_name = state.me.name or ""
             local display_lines = M.build_display_lines(state.history, content_ctx.w, my_name)
             M.render_chat(content_ctx, display_lines, "chat", content.height)
         elseif current_page == "help" then
@@ -706,7 +669,7 @@ function on_tick(dirty_tags, tick, ctx)
     -- Layout is 1-indexed (matches ANSI), columns are 1-indexed
     if bar_layout["input"] and tools and tools.set_cursor_pos then
         local inp = input.get_state()
-        local room = (state.room or {}).name or "lobby"
+        local room = (state.room or {}).name or "nowhere"
 
         -- Calculate prompt width (must match bars.item("prompt") output)
         local prompt_text = mode.is_normal() and (room .. "│") or (room .. "> ")

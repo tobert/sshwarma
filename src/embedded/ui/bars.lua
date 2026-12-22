@@ -193,20 +193,6 @@ function M.render_items(bar_def, width, state)
         end
     end
 
-    -- Always log bar width calculation for debugging
-    if tools and tools.log_info then
-        local item_widths = {}
-        for _, seg in ipairs(raw_segments) do
-            if not seg.spacer then
-                table.insert(item_widths, string.format("%q=%d", seg.text:sub(1,8), seg._width or 0))
-            end
-        end
-        tools.log_info(string.format(
-            "bar %s: total=%d width=%d | %s",
-            bar_def.name, total_fixed_width, width, table.concat(item_widths, ", ")
-        ))
-    end
-
     -- Distribute remaining space among spacers
     local remaining = math.max(0, width - total_fixed_width)
     local num_spacers = #spacer_indices

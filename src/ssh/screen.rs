@@ -18,10 +18,16 @@ pub fn spawn_screen_refresh(
     lua_runtime: Arc<TokioMutex<LuaRuntime>>,
     lua_reload_rx: LuaReloadReceiver,
     term_size: watch::Receiver<(u16, u16)>,
+    world_changed: watch::Receiver<u64>,
 ) {
-    tokio::spawn(async move {
-        screen_refresh_task(handle, channel, lua_runtime, lua_reload_rx, term_size).await;
-    });
+    tokio::spawn(screen_refresh_task(
+        handle,
+        channel,
+        lua_runtime,
+        lua_reload_rx,
+        term_size,
+        world_changed,
+    ));
 }
 
 /// Event-driven screen refresh with tag-based dirty tracking
@@ -34,6 +40,7 @@ async fn screen_refresh_task(
     lua_runtime: Arc<TokioMutex<LuaRuntime>>,
     mut lua_reload_rx: LuaReloadReceiver,
     mut term_size: watch::Receiver<(u16, u16)>,
+    mut world_changed: watch::Receiver<u64>,
 ) {
     let (mut term_width, mut term_height) = *term_size.borrow_and_update();
 
@@ -85,6 +92,13 @@ async fn screen_refresh_task(
 
         let event = tokio::select! {
             _ = dirty.notified() => Event::Dirty,
+            changed = world_changed.changed() => {
+                if changed.is_err() {
+                    break; // The server is shutting down
+                }
+                dirty.mark_many(["status", "chat"]);
+                Event::Dirty
+            }
             reload = lua_reload_rx.recv() => {
                 match reload {
                     Some(e) => Event::Reload(e.module_name().to_string()),

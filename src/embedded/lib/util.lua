@@ -1,7 +1,7 @@
 --- util.lua - Shared utilities for sshwarma Lua code
 ---
 --- Provides common helpers used across commands and UI modules.
---- Consolidates direction tables, formatting functions, and session helpers.
+--- Consolidates direction tables, formatting functions, and time.
 ---
 --- Copyright (c) 2025 Andrew Tobey
 --- MIT License (see LICENSE)
@@ -66,35 +66,6 @@ function M.truncate(s, max, suffix)
     suffix = suffix or "..."
     if #s <= max then return s end
     return s:sub(1, max - #suffix) .. suffix
-end
-
---------------------------------------------------------------------------------
--- Session Helpers
---------------------------------------------------------------------------------
-
---- Get current agent ID from session.
---- @return string|nil Agent UUID or nil if not logged in
-function M.get_agent_id()
-    local session = tools.session()
-    return session and session.agent_id
-end
-
---- Get current room ID from session.
---- @return string|nil Room UUID or nil if not in a room
-function M.get_room_id()
-    local session = tools.session()
-    return session and session.room_id
-end
-
---------------------------------------------------------------------------------
--- Status Indicators
---------------------------------------------------------------------------------
-
---- Get a status indicator character.
---- @param connected boolean Whether the item is connected/active
---- @return string Status indicator ("+" for active, "o" for inactive)
-function M.status_indicator(connected)
-    return connected and "+" or "o"
 end
 
 return M

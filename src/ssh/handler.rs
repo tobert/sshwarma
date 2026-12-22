@@ -1,10 +1,10 @@
 //! SSH connection handler
 
-use crate::db::keys::fingerprint;
 use crate::lua::LuaRuntime;
+use crate::lua::Session as Player;
 use crate::ssh::screen::spawn_screen_refresh;
-use crate::state::SharedState;
-use crate::{lua::SessionContext, ops};
+use crate::state::{Connected, SharedState};
+use crate::village::fingerprint;
 use anyhow::{Context, Result};
 use russh::server::{self, ChannelOpenHandle, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, Pty};
@@ -15,11 +15,12 @@ use tracing::{info, warn};
 /// Per-connection SSH handler
 pub struct SshHandler {
     pub state: Arc<SharedState>,
-    /// Whose key logged in
-    pub username: Option<String>,
+    /// The id of whoever's key logged in
+    pub actor_id: Option<String>,
+    /// Shows them as here for as long as we hold it
+    connected: Option<Connected>,
     /// Columns and rows. The screen task watches for changes.
     term_size: watch::Sender<(u16, u16)>,
-    /// Also holds where this session is, in its session context
     pub lua_runtime: Option<Arc<Mutex<LuaRuntime>>>,
 }
 
@@ -27,7 +28,8 @@ impl SshHandler {
     pub fn new(state: Arc<SharedState>) -> Self {
         Self {
             state,
-            username: None,
+            actor_id: None,
+            connected: None,
             term_size: watch::Sender::new((80, 24)),
             lua_runtime: None,
         }
@@ -47,13 +49,6 @@ impl SshHandler {
         let lua_runtime = self.lua_runtime.as_ref()?;
         let lua = lua_runtime.lock().await;
         Some(f(&lua))
-    }
-
-    /// The name of the room this session is in
-    pub async fn current_room(&self) -> Option<String> {
-        self.with_lua(|lua| lua.tool_state().current_room_name())
-            .await
-            .flatten()
     }
 
     /// Mark a UI region as dirty for redraw.
@@ -85,44 +80,27 @@ impl SshHandler {
     // Other Methods
     // =========================================================================
 
-    /// Initialize session after authentication
-    pub async fn init_session(&mut self, username: &str) -> Result<()> {
-        self.username = Some(username.to_string());
+    /// Show the player as here and say hello
+    async fn arrive(&mut self) -> Result<()> {
+        let actor_id = self.actor_id.clone().context("not logged in")?;
+        let actor = self.state.village.actor(&actor_id)?;
+        let news = self.state.village.unread(&actor_id)?;
 
-        // Create Lua runtime (automatically loads user-specific script)
-        let runtime = LuaRuntime::new_for_user(Some(username))?;
+        let runtime = LuaRuntime::new_for_user(Some(&actor.name))?;
+        let tools = runtime.tool_state();
+        tools.set_session(Player {
+            state: self.state.clone(),
+            actor_id: actor_id.clone(),
+            started: std::time::Instant::now(),
+        });
+        let mut hello = format!("Welcome, {}!", actor.name);
+        if news > 0 {
+            hello.push_str(" Something happened while you were away: /news");
+        }
+        tools.push_notification(hello, 8000);
 
-        // Set shared state so the tools table can reach the world
-        runtime
-            .tool_state()
-            .set_shared_state(Some(self.state.clone()));
-
-        let runtime = Arc::new(Mutex::new(runtime));
-        self.lua_runtime = Some(runtime);
-
-        Ok(())
-    }
-
-    /// Put this session in the lobby and say hello
-    async fn arrive(&self) -> Result<()> {
-        let username = self.username.as_deref().context("not logged in")?;
-        let agent = self
-            .state
-            .db
-            .get_agent_by_name(username)?
-            .with_context(|| format!("agent not found: {username}"))?;
-        let room = ops::arrive(&self.state, username).await?;
-        let room_id = self.state.db.get_room_by_name(&room.name)?.map(|r| r.id);
-
-        self.with_lua(|lua| {
-            let state = lua.tool_state();
-            state.set_session_context(Some(SessionContext {
-                agent_id: agent.id,
-                room_id,
-            }));
-            state.push_notification(format!("Welcome, {username}!"), 5000);
-        })
-        .await;
+        self.lua_runtime = Some(Arc::new(Mutex::new(runtime)));
+        self.connected = Some(self.state.connect(&actor_id));
         Ok(())
     }
 
@@ -147,29 +125,7 @@ impl SshHandler {
     fn hang_up(&mut self, channel: ChannelId, session: &mut Session) {
         let _ = session.data(channel, RESTORE_TERMINAL);
         let _ = session.close(channel);
-        self.depart();
-    }
-
-    /// This session is over, so take it out of its room. Safe to call twice.
-    fn depart(&mut self) {
-        let (Some(username), Some(lua_runtime)) = (self.username.take(), self.lua_runtime.take())
-        else {
-            return;
-        };
-        let state = self.state.clone();
-        tokio::spawn(async move {
-            let room = lua_runtime.lock().await.tool_state().current_room_name();
-            if let Some(room) = room {
-                ops::depart(&state, &username, &room).await;
-            }
-            info!(%username, "disconnected");
-        });
-    }
-}
-
-impl Drop for SshHandler {
-    fn drop(&mut self) {
-        self.depart();
+        self.connected = None;
     }
 }
 
@@ -181,7 +137,7 @@ impl server::Handler for SshHandler {
         _user: &str,
         offer: PublicKeyOffer<'_>,
     ) -> Result<server::Auth, Self::Error> {
-        match self.state.db.name_for_key(offer.public_key)? {
+        match self.state.village.actor_for_key(offer.public_key)? {
             Some(_) => Ok(server::Auth::Accept),
             None => {
                 // The fingerprint lets an admin match a failed login to a key they were sent
@@ -197,13 +153,11 @@ impl server::Handler for SshHandler {
         _user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
-        let Some(name) = self.state.db.name_for_key(key.public_key)? else {
+        self.actor_id = self.state.village.actor_for_key(key.public_key)?;
+        let Some(id) = &self.actor_id else {
             return Ok(server::Auth::reject());
         };
-        self.init_session(&name)
-            .await
-            .with_context(|| format!("failed to start a session for {name}"))?;
-        info!(%name, "authenticated");
+        info!(name = %self.state.village.actor(id)?.name, "authenticated");
         Ok(server::Auth::Accept)
     }
 
@@ -261,6 +215,7 @@ impl server::Handler for SshHandler {
             lua_rt,
             lua_reload_rx,
             self.term_size.subscribe(),
+            self.state.changed.subscribe(),
         );
 
         Ok(())
@@ -326,7 +281,7 @@ impl server::Handler for SshHandler {
         _channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.depart();
+        self.connected = None;
         Ok(())
     }
 

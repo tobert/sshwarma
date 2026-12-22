@@ -32,8 +32,9 @@ curl -sf https://github.com/fern.keys | sshwarma-admin add fern -
 
 ## Playing
 
-Type to talk. `/help` lists commands; `/rooms`, `/create attic`, `/vibe dusty light`, `/portal down lobby` and `/go down`
-will get you started. `Escape` switches to vim-style normal mode for scrolling, and `i` switches back.
+Type to talk. You wake up in a room of your own: `/describe here: a loft full of clocks`, `/make brass clock: It runs
+backwards.`, then `/go out` to the village and `/go fern` to visit a friend. `/help` lists the rest. `Escape` switches
+to vim-style normal mode for scrolling, and `i` switches back.
 
 ## Configuration
 

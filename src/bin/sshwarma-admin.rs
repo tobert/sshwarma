@@ -4,18 +4,21 @@ use std::io::Read;
 
 use anyhow::{bail, Context, Result};
 
-use sshwarma::db::keys::{parse_public_keys, KeysAdded};
-use sshwarma::db::Database;
 use sshwarma::paths;
+use sshwarma::village::{parse_public_keys, KeysAdded, Village};
 
 const USAGE: &str = r#"sshwarma-admin - manage who can log in (no restart needed)
 
   add <name> <key>        create a person with their first key
-  add-key <name> <key>    give an existing person another key
-  keys <name>             show a person's keys
+  add-agent <name> <person> <key>
+                          create an agent that a person answers for
+  add-key <name> <key>    give an existing person or agent another key
+  keys <name>             show someone's keys
   list                    show everyone
   remove-key <SHA256:..>  remove one key
-  remove <name>           remove all of a person's keys; their name stays taken
+  remove <name>           remove all of someone's keys; their name stays taken
+  admin <name>            let a person change the shared rooms
+  not-admin <name>        stop letting them
 
 <key> is the public key itself in quotes, a .pub file, or - to read stdin.
 A file or stdin may hold several keys, one per line:
@@ -38,18 +41,29 @@ fn main() -> Result<()> {
             let keys = parse_public_keys(&read_key(key)?)?;
             report(name, &open()?.add_person(name, &keys)?);
         }
+        ["add-agent", name, person, key] => {
+            let keys = parse_public_keys(&read_key(key)?)?;
+            report(name, &open()?.add_agent(name, person, &keys)?);
+        }
+        ["admin", name] => open()?.set_admin(name, true)?,
+        ["not-admin", name] => open()?.set_admin(name, false)?,
         ["add-key", name, key] => {
             let keys = parse_public_keys(&read_key(key)?)?;
             report(name, &open()?.add_keys(name, &keys)?);
         }
         ["keys", name] => {
-            for key in open()?.list_keys_for_user(name)? {
+            for key in open()?.keys_of(name)? {
                 println!("{} {}", key.fingerprint, key.comment);
             }
         }
         ["list"] => {
-            for user in open()?.list_users()? {
-                println!("{} ({} keys)", user.handle, user.key_count);
+            for account in open()?.accounts()? {
+                let what = match &account.agent_of {
+                    Some(person) => format!(", {person}'s agent"),
+                    None if account.is_admin => ", admin".to_string(),
+                    None => String::new(),
+                };
+                println!("{} ({} keys{what})", account.name, account.keys);
             }
         }
         ["remove-key", fingerprint] => {
@@ -70,8 +84,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn open() -> Result<Database> {
-    Database::open(paths::db_path()).context("failed to open database")
+fn open() -> Result<Village> {
+    Village::open(paths::db_path())
 }
 
 fn read_key(source: &str) -> Result<String> {

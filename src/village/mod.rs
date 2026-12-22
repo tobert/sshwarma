@@ -36,6 +36,15 @@ const MAX_OWNED: i64 = 500;
 /// Events one call returns
 const MAX_EVENTS: usize = 50;
 
+/// Which events are news to an actor: ?1 is the last one they were told, ?2 their id, ?3 their
+/// home, ?4 where they are and ?5 the last event before they came there. Talk in someone's home
+/// is not reported to them unless they were there for it.
+const IS_NEWS: &str = "e.seq > ?1 AND e.actor_id != ?2 AND (
+    e.to_id = ?2
+    OR (e.kind != 'letter' AND e.room_id = ?3 AND e.kind != 'say')
+    OR (e.kind != 'letter' AND e.room_id = ?4 AND e.seq > ?5)
+)";
+
 /// Why the world said no, in words meant for the player. Any other error is a fault of ours.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal(pub String);
@@ -97,6 +106,8 @@ pub struct ThingView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Place {
+    #[serde(skip)]
+    pub room_id: String,
     pub room: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
@@ -236,6 +247,14 @@ impl Village {
         Ok(result)
     }
 
+    /// Look at the world as this actor, changing nothing
+    fn see<T>(&self, id: &str, f: impl FnOnce(&Transaction, &Actor) -> Result<T>) -> Result<T> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let actor = actor_by_id(&tx, id)?;
+        f(&tx, &actor)
+    }
+
     pub fn actor(&self, id: &str) -> Result<Actor> {
         actor_by_id(&*self.conn()?, id)
     }
@@ -243,11 +262,11 @@ impl Village {
     // --- Seeing ---
 
     pub fn look(&self, id: &str) -> Result<Place> {
-        self.act(id, place)
+        self.see(id, place)
     }
 
     pub fn examine(&self, id: &str, thing: &str) -> Result<ThingView> {
-        self.act(id, |tx, me| {
+        self.see(id, |tx, me| {
             let thing = reachable(tx, me, thing)?;
             view(tx, me, &thing)
         })
@@ -271,7 +290,7 @@ impl Village {
 
     /// The latest talk and happenings where this actor is, oldest first
     pub fn recent(&self, id: &str, limit: usize) -> Result<Vec<Event>> {
-        self.act(id, |tx, me| {
+        self.see(id, |tx, me| {
             let mut events = events(
                 tx,
                 "e.room_id = ?1 AND e.kind != 'letter' ORDER BY e.seq DESC LIMIT ?2",
@@ -286,14 +305,9 @@ impl Village {
     /// their home, and what happened around them since they came to where they are.
     pub fn news(&self, id: &str) -> Result<News> {
         self.act(id, |tx, me| {
-            // Talk in someone's home is not reported to them unless they were there for it
             let mut events = events(
                 tx,
-                "e.seq > ?1 AND e.actor_id != ?2 AND (
-                     e.to_id = ?2
-                     OR (e.kind != 'letter' AND e.room_id = ?3 AND e.kind != 'say')
-                     OR (e.kind != 'letter' AND e.room_id = ?4 AND e.seq > ?5)
-                 ) ORDER BY e.seq LIMIT ?6",
+                &format!("{IS_NEWS} ORDER BY e.seq LIMIT ?6"),
                 params![
                     me.news_seq,
                     me.id,
@@ -314,6 +328,21 @@ impl Village {
                 params![me.id, seen],
             )?;
             Ok(News { events, more })
+        })
+    }
+
+    /// How many letters, gifts and visits home wait in this actor's news. It leaves out what
+    /// happens around them, which a terminal shows anyway.
+    pub fn unread(&self, id: &str) -> Result<i64> {
+        self.see(id, |tx, me| {
+            Ok(tx.query_row(
+                &format!(
+                    "SELECT count(*) FROM events e
+                     WHERE {IS_NEWS} AND (e.to_id = ?2 OR e.room_id != ?4)"
+                ),
+                params![me.news_seq, me.id, me.home_id, me.place_id, me.arrived_seq],
+                |row| row.get(0),
+            )?)
         })
     }
 
@@ -902,6 +931,7 @@ fn place(tx: &Transaction, me: &Actor) -> Result<Place> {
         you_hold: names(tx, "holder_id", &me.id)?,
         you_may_change_it: may_change_room(tx, me, &here)?,
         room: here.name,
+        room_id: here.id,
         vibe: here.vibe,
     })
 }

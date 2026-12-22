@@ -1,193 +1,320 @@
--- commands/init.lua - Main command dispatcher for sshwarma
---
--- Provides a Lua-based command handler that maps slash commands to
--- appropriate handlers. Commands are grouped into submodules:
---   - commands.nav:     Moving and looking (rooms, join, leave, go, exits, look, who)
---   - commands.room:    Rooms (create, vibe, portal)
---   - commands.history: Recent chat
---
--- Commands that display content use page.show() directly. Commands returning
--- quick feedback use: {text = "...", mode = "notification"}
+--- What people can type after a slash.
+---
+--- A handler gets the rest of the line and returns text to show briefly, or nil after opening a
+--- page. `act` does the work and raises the world's own words when it says no.
 
-local fun = require('fun')
+local page = require('page')
+local util = require('util')
 
 local M = {}
 
--- ============================================================================
--- Load submodules
--- ============================================================================
+--- An error whose text is meant for the player, not a fault in this file
+local function refuse(why)
+    error({say = why}, 0)
+end
 
--- Navigation commands (rooms, join, leave, go, exits, look, who)
-local nav = require("commands.nav")
-
--- Room management commands (create, vibe, portal)
-local room = require("commands.room")
-
--- Recent chat
-local history = require("commands.history")
-
--- ============================================================================
--- System commands (inline implementations)
--- ============================================================================
-
-local function cmd_help(args)
-    local page = require('page')
-
-    -- Check if a topic was provided
-    local topic = args and args:match("%S+")
-
-    if topic then
-        -- Topic help: delegate to help module
-        local help_lib = require('help')
-        local content, err = help_lib.help(topic)
-        if err or not content then
-            return {
-                text = err or ("No help found for: " .. topic),
-                mode = "notification"
-            }
-        end
-        page.show("Help: " .. topic, content)
-        return {}
+local function act(name, args)
+    local result, why = tools.act(name, args)
+    if why then
+        refuse(why)
     end
+    return result
+end
 
-    -- General command help
-    local help_text = [[
-Navigation:
-  /rooms              List rooms
-  /join <room>        Enter a room
-  /leave              Return to lobby
-  /create <name>      New room
-  /go <direction>     Navigate via exit
-  /exits              List exits from room
+local function trim(text)
+    return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function need(text, usage)
+    text = trim(text)
+    if text == "" then
+        refuse("Usage: " .. usage)
+    end
+    return text
+end
+
+--- Split "a <word> b" in two at the first match
+local function split(args, separator, usage)
+    local from, to = args:find(separator)
+    if not from then
+        refuse("Usage: " .. usage)
+    end
+    return need(args:sub(1, from - 1), usage), need(args:sub(to + 1), usage)
+end
+
+local function written(text)
+    return string.format("%s\n  (written by %s)", text.text, text.by)
+end
+
+local function show_place(place)
+    local lines = {}
+    local function add(...)
+        table.insert(lines, string.format(...))
+    end
+    if place.owner then
+        add("This is %s's.\n", place.owner)
+    end
+    if place.vibe then
+        add("Vibe: %s\n", place.vibe)
+    end
+    if place.description then
+        add("%s\n", written(place.description))
+    end
+    if place.hint then
+        add("Nobody has described your room yet. /describe here: <what it looks like>\n")
+    end
+    if #place.things > 0 then
+        add("Things: %s", table.concat(place.things, ", "))
+    end
+    if #place.you_hold > 0 then
+        add("You hold: %s", table.concat(place.you_hold, ", "))
+    end
+    for _, person in ipairs(place.people) do
+        local whose = person.agent_of and string.format(", %s's agent", person.agent_of) or ""
+        add("%s%s is here%s", person.name, whose, person.awake and "" or ", asleep")
+    end
+    local exits = {}
+    for direction, room in pairs(place.exits) do
+        table.insert(exits, string.format("  %s -> %s", direction, room))
+    end
+    table.sort(exits)
+    add("\nExits:\n%s", #exits > 0 and table.concat(exits, "\n") or "  none")
+    page.show(place.room, table.concat(lines, "\n"))
+end
+
+local function show_events(title, events, nothing)
+    if #events == 0 then
+        return nothing
+    end
+    local lines = {}
+    for _, event in ipairs(events) do
+        local message = screen.as_message(event)
+        local text = message.content
+        if event.kind == "say" then
+            text = string.format("%s: %s", event.by, event.text)
+        elseif event.kind == "letter" then
+            text = string.format("A letter from %s:\n  %s\n", event.by, event.text)
+        end
+        table.insert(lines, string.format("%s, %s: %s", util.format_time(event.at), event.room, text))
+    end
+    page.show(title, table.concat(lines, "\n"))
+end
+
+local HELP = [[
+Just type to talk to everyone in the room.
 
 Looking:
-  /look               Room summary
-  /who                Who's online
-  /history [n]        Recent messages
+  /look [thing]             Look around, or at one thing
+  /news                     Letters, visits, and what you missed
+  /history [n]              Recent talk here
+  /rooms                    Every room there is
 
-Building:
-  /vibe [text]        Set/view room vibe
-  /portal <dir> <room>  Create exit to another room
+Going:
+  /go <exit or place>       Through an exit, to a room, or to someone's home
+  /home                     Your own room
 
-Communication:
-  <text>              Say to room
+Things:
+  /make <name>: <description>
+  /box <name>: <description>   Something that holds things
+  /take, /drop, /destroy <thing>
+  /give <thing> to <name>
+  /put <thing> in <thing>
+  /offer <thing>            Let visitors take it. /keep <thing> undoes that
 
-Help Topics:
-  /help fun           Luafun functional programming
-  /help str           String utilities
-  /help inspect       Table pretty-printing
-  /help room          Room navigation, vibes
+Building, in your own room or where you are a builder:
+  /describe <thing>: <text>, or /describe here: <text>
+  /rename <thing>: <new name>, or /rename here: <new name>
+  /vibe <words>             The mood
+  /door <direction> <place> Make a door. /close <direction> removes it
+  /builder <name>           Let someone build here. /unbuilder <name> undoes that
 
-/quit to disconnect
+People:
+  /write <name>: <text>     Leave a letter, even if they are away
+
+/help room, /help fun, /help str, /help inspect: more on those.   /quit to leave.
 ]]
 
-    page.show("Help", help_text)
-    return {}
-end
-
-local function cmd_quit(args)
-    local page = require('page')
-    page.show("Quit", "Goodbye!")
-    return {}
-end
-
-local function cmd_clear(args)
-    -- Clear is typically handled by the terminal layer
-    -- Return empty response to signal success without visible output
-    return {
-        text = "",
-        mode = "notification"
-    }
-end
-
--- ============================================================================
--- Handler dispatch table
--- ============================================================================
-
-local handlers = {
-    -- Navigation (from commands.nav)
-    ["rooms"]   = nav.rooms,
-    ["join"]    = nav.join,
-    ["leave"]   = nav.leave,
-    ["go"]      = nav.go,
-    ["exits"]   = nav.exits,
-    ["look"]    = nav.look,
-    ["who"]     = nav.who,
-
-    -- Room management (from commands.room)
-    ["create"]  = room.create,
-    ["vibe"]    = room.vibe,
-    ["portal"]  = room.portal,
-
-    -- History (from commands.history)
-    ["history"] = history.history,
-
-    -- System (inline)
-    ["help"]  = cmd_help,
-    ["quit"]  = cmd_quit,
-    ["clear"] = cmd_clear,
-}
-
--- ============================================================================
--- Public API
--- ============================================================================
-
---- Dispatch a command by name
---- @param name string The command name (without leading slash)
---- @param args string The arguments string (may be empty)
---- @return table Action table with {text, mode, title?}
-function M.dispatch(name, args)
-    -- Check built-in handlers first
-    local handler = handlers[name]
-    if handler then
-        local ok, result = pcall(handler, args or "")
-        if ok then
-            -- Ensure result has required fields
-            result.text = result.text or ""
-            result.mode = result.mode or "notification"
-            return result
-        else
-            -- Handler threw an error
-            return {
-                text = "Error in /" .. name .. ": " .. tostring(result),
-                mode = "notification"
-            }
+local function change_named(field, usage)
+    return function(args)
+        local thing, text = split(args, ":", usage)
+        local change = {[field] = text}
+        if thing ~= "here" then
+            change.thing = thing
         end
+        act("change", change)
+        return "Done."
     end
-
-    return {
-        text = "Unknown command: /" .. name,
-        mode = "notification"
-    }
 end
 
---- Check if a command exists
---- @param name string The command name
---- @return boolean
-function M.exists(name)
-    return handlers[name] ~= nil
+local function with_thing(action, usage, reply)
+    return function(args)
+        local thing = need(args, usage)
+        act(action, {thing = thing})
+        return string.format(reply, thing)
+    end
 end
 
---- Get list of all command names
---- @return table Array of command names (sorted)
+local function set_takeable(takeable, usage, reply)
+    return function(args)
+        local thing = need(args, usage)
+        act("change", {thing = thing, takeable = takeable})
+        return string.format(reply, thing)
+    end
+end
+
+local function set_builder(allowed, usage, reply)
+    return function(args)
+        local who = need(args, usage)
+        act("builder", {who = who, allowed = allowed})
+        return string.format(reply, who)
+    end
+end
+
+local function make(container, usage)
+    return function(args)
+        local name, description = args:match("^([^:]*):(.*)$")
+        local made = act("make", {
+            name = need(name or args, usage),
+            description = trim(description or ""),
+            container = container,
+        })
+        return "Made: " .. made.name
+    end
+end
+
+local function go(to)
+    show_place(act("move", {to = to}))
+end
+
+local handlers
+handlers = {
+    look = function(args)
+        local thing = trim(args)
+        if thing == "" then
+            return show_place(act("look"))
+        end
+        local seen = act("examine", {thing = thing})
+        local lines = {seen.description and written(seen.description) or "You see nothing special yet."}
+        if seen.owner then
+            table.insert(lines, string.format("It is %s's.", seen.owner))
+        end
+        if seen.contains then
+            local inside = #seen.contains > 0 and table.concat(seen.contains, ", ") or "nothing"
+            table.insert(lines, "Inside: " .. inside)
+        end
+        page.show(seen.name, table.concat(lines, "\n\n"))
+    end,
+    news = function()
+        local news = act("news")
+        local reply = show_events("News", news.events, "Nothing new.")
+        return news.more and "There is more: /news again" or reply
+    end,
+    history = function(args)
+        local limit = math.max(1, math.floor(tonumber(trim(args)) or 20))
+        return show_events("History", act("recent", {limit = limit}), "Nothing has happened here yet.")
+    end,
+    rooms = function()
+        local lines = {}
+        for _, room in ipairs(act("rooms")) do
+            table.insert(lines, room.vibe ~= "" and string.format("%s (%s)", room.name, room.vibe) or room.name)
+        end
+        page.show("Rooms", table.concat(lines, "\n"))
+    end,
+    go = function(args)
+        go(need(args, "/go <exit or place>"))
+    end,
+    home = function()
+        go("home")
+    end,
+    make = make(false, "/make <name>: <description>"),
+    box = make(true, "/box <name>: <description>"),
+    take = with_thing("take", "/take <thing>", "Taken: %s"),
+    drop = with_thing("drop", "/drop <thing>", "Put down: %s"),
+    destroy = with_thing("destroy", "/destroy <thing>", "Destroyed: %s"),
+    give = function(args)
+        local thing, to = split(args, "%s+to%s+", "/give <thing> to <name>")
+        act("give", {thing = thing, to = to})
+        return string.format("Given to %s: %s", to, thing)
+    end,
+    put = function(args)
+        local thing, into = split(args, "%s+in%s+", "/put <thing> in <thing>")
+        act("put", {thing = thing, into = into})
+        return string.format("In %s: %s", into, thing)
+    end,
+    offer = set_takeable(true, "/offer <thing>", "Visitors may take: %s"),
+    keep = set_takeable(false, "/keep <thing>", "Visitors may not take: %s"),
+    describe = change_named("description", "/describe <thing or here>: <text>"),
+    rename = change_named("name", "/rename <thing or here>: <new name>"),
+    vibe = function(args)
+        act("change", {vibe = trim(args)})
+        return "Vibe set: " .. trim(args)
+    end,
+    door = function(args)
+        local direction, to = split(args, "%s+", "/door <direction> <place>")
+        act("door", {direction = direction, to = to})
+        return string.format("A door: %s", direction)
+    end,
+    close = function(args)
+        act("door", {direction = need(args, "/close <direction>")})
+        return "Closed."
+    end,
+    builder = set_builder(true, "/builder <name>", "%s may build here."),
+    unbuilder = set_builder(false, "/unbuilder <name>", "%s may no longer build here."),
+    found = function(args)
+        local name = need(args, "/found <name>")
+        act("found", {name = name})
+        return "Founded: " .. name
+    end,
+    write = function(args)
+        local to, text = split(args, ":", "/write <name>: <text>")
+        act("write", {to = to, text = text})
+        return "Your letter to " .. to .. " is waiting for them."
+    end,
+    help = function(args)
+        local topic = trim(args)
+        if topic == "" then
+            page.show("Help", HELP)
+            return
+        end
+        local content, why = require('help').help(topic)
+        if not content then
+            refuse(why)
+        end
+        page.show("Help: " .. topic, content)
+    end,
+}
+handlers.l = handlers.look
+handlers.join = handlers.go
+
+--- Run a command. Returns {text, mode}, as Rust expects.
+function M.dispatch(name, args)
+    local handler = handlers[name]
+    if not handler then
+        return {text = "Unknown command: /" .. name .. ". Try /help", mode = "notification"}
+    end
+    local ok, result = pcall(handler, args or "")
+    if ok then
+        return {text = result or "", mode = "notification"}
+    elseif type(result) == "table" and result.say then
+        return {text = result.say, mode = "notification"}
+    end
+    tools.log_error("command failed: /" .. name .. ": " .. tostring(result))
+    return {text = "Something broke in /" .. name .. ". It is our fault and it is logged.", mode = "notification"}
+end
+
+--- Every command's name, sorted
 function M.list()
-    local names = fun.iter(handlers):map(function(k, _) return k end):totable()
+    local names = {}
+    for name in pairs(handlers) do
+        table.insert(names, name)
+    end
     table.sort(names)
     return names
 end
 
---- Register a new command handler
---- Used by submodules to extend the command set
---- @param name string The command name
---- @param handler function The handler function
+--- Add a command, for operators' own scripts
 function M.register(name, handler)
     handlers[name] = handler
-end
-
---- Unregister a command handler
---- @param name string The command name
-function M.unregister(name)
-    handlers[name] = nil
 end
 
 return M

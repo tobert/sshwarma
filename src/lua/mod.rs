@@ -12,7 +12,7 @@ pub mod watcher;
 pub use context::{NotificationLevel, PendingNotification};
 pub use dirty::DirtyState;
 pub use reload::{LuaReloadEvent, LuaReloadReceiver, LuaReloadSender};
-pub use tools::{lua_to_json, InputState, LuaToolState, SessionContext};
+pub use tools::{lua_to_json, InputState, LuaToolState, Session};
 pub use watcher::{start_watcher, WatcherHandle};
 
 use crate::lua::tools::register_tools;
@@ -120,15 +120,6 @@ const HELP_MODULE: &str = include_str!("../embedded/lib/help.lua");
 /// Embedded commands dispatcher
 const COMMANDS_MODULE: &str = include_str!("../embedded/commands/init.lua");
 
-/// Embedded navigation commands
-const COMMANDS_NAV_MODULE: &str = include_str!("../embedded/commands/nav.lua");
-
-/// Embedded room management commands
-const COMMANDS_ROOM_MODULE: &str = include_str!("../embedded/commands/room.lua");
-
-/// Embedded history commands
-const COMMANDS_HISTORY_MODULE: &str = include_str!("../embedded/commands/history.lua");
-
 /// Registry of embedded Lua modules
 ///
 /// Provides module lookup for the custom require system.
@@ -171,9 +162,6 @@ impl EmbeddedModules {
 
         // Command modules
         modules.insert("commands".to_string(), COMMANDS_MODULE);
-        modules.insert("commands.nav".to_string(), COMMANDS_NAV_MODULE);
-        modules.insert("commands.room".to_string(), COMMANDS_ROOM_MODULE);
-        modules.insert("commands.history".to_string(), COMMANDS_HISTORY_MODULE);
 
         Self { modules }
     }
@@ -796,7 +784,6 @@ impl LuaRuntime {
     /// Loads the commands module and calls `commands.dispatch(name, args)`.
     /// Returns the result table converted to CommandResult.
     pub fn call_dispatch_command(&self, name: &str, args: &str) -> Result<Option<CommandResult>> {
-        tracing::info!("call_dispatch_command: getting commands module");
         // Use require() to get cached commands module (or load if first time)
         let commands: Table = self
             .lua
@@ -807,23 +794,16 @@ impl LuaRuntime {
             )
             .eval()
             .map_err(|e| anyhow::anyhow!("failed to get commands module: {}", e))?;
-        tracing::info!("call_dispatch_command: got commands module");
 
         // Check if dispatch function exists
         let dispatch_fn: mlua::Function = commands
             .get("dispatch")
             .map_err(|e| anyhow::anyhow!("commands.dispatch not found: {}", e))?;
-        tracing::info!(
-            "call_dispatch_command: calling dispatch({}, {})",
-            name,
-            args
-        );
 
         // Call dispatch(name, args)
         let result: Table = dispatch_fn
             .call::<Table>((name, args))
             .map_err(|e| anyhow::anyhow!("commands.dispatch failed: {}", e))?;
-        tracing::info!("call_dispatch_command: dispatch returned");
 
         // Parse result table {text, mode, title?}
         let text: String = result.get("text").unwrap_or_default();
@@ -921,6 +901,94 @@ mod tests {
             checked > 20,
             "only found {checked} uses; is the scan broken?"
         );
+        Ok(())
+    }
+
+    /// Every command, in an order where each one works, then misused
+    #[test]
+    fn test_every_command_runs() -> anyhow::Result<()> {
+        use crate::state::SharedState;
+        use crate::village::{parse_public_keys, Village};
+        const KEYS: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB
+             ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC";
+        let village = Village::in_memory()?;
+        let keys = parse_public_keys(KEYS)?;
+        village.add_person("fern", &keys[..1])?;
+        village.add_agent("robin", "fern", &keys[1..])?;
+        village.set_admin("fern", true)?;
+        let id = |n: usize| -> Result<String> { Ok(village.actor_for_key(&keys[n])?.unwrap()) };
+        let (fern, robin) = (id(0)?, id(1)?);
+        village.go(&robin, "fern")?;
+
+        let runtime = LuaRuntime::new()?;
+        runtime.tool_state().set_session(Session {
+            state: std::sync::Arc::new(SharedState::new(
+                village,
+                Default::default(),
+                LuaReloadSender::new(),
+            )),
+            actor_id: fern,
+            started: std::time::Instant::now(),
+        });
+        let mut tried = std::collections::BTreeSet::new();
+        for (line, expected) in [
+            ("help", ""),
+            ("help room", ""),
+            ("look", ""),
+            ("l", ""),
+            ("history", ""),
+            ("rooms", ""),
+            ("box box: Big: very big.", "Made: box"),
+            ("make coin", "Made: coin"),
+            ("look box", ""),
+            ("offer coin", "Visitors may take: coin"),
+            ("keep coin", "Visitors may not take: coin"),
+            ("describe box: Bigger.", "Done."),
+            ("describe here: Green.", "Done."),
+            ("rename box: crate", "Done."),
+            ("vibe leafy", "Vibe set: leafy"),
+            ("take coin", "Taken: coin"),
+            ("drop coin", "Put down: coin"),
+            ("take coin", "Taken: coin"),
+            ("give coin to moss", "nobody here has that name"),
+            ("give coin to robin", "Given to robin: coin"),
+            ("take crate", "Taken: crate"),
+            ("make pin", "Made: pin"),
+            ("take pin", "Taken: pin"),
+            ("put pin in crate", "In crate: pin"),
+            ("destroy crate", "Destroyed: crate"),
+            ("door north the hill", "A door: north"),
+            ("close north", "Closed."),
+            ("builder robin", "robin may build here."),
+            ("unbuilder robin", "robin may no longer build here."),
+            ("found the mill", "Founded: the mill"),
+            (
+                "write robin: Tea: at four.",
+                "Your letter to robin is waiting for them.",
+            ),
+            ("news", ""),
+            ("go out", ""),
+            ("join the hill", ""),
+            ("home", ""),
+        ] {
+            let (name, args) = line.split_once(' ').unwrap_or((line, ""));
+            let reply = runtime.call_dispatch_command(name, args)?.unwrap().text;
+            assert_eq!(reply, expected, "/{line}");
+            tried.insert(name.to_string());
+        }
+
+        let all: Vec<String> = runtime
+            .lua()
+            .load("return require('commands').list()")
+            .eval()?;
+        assert_eq!(all, tried.into_iter().collect::<Vec<_>>());
+        for name in all {
+            for args in ["", "%s", "to in : here", "a:b"] {
+                let reply = runtime.call_dispatch_command(&name, args)?.unwrap().text;
+                assert!(!reply.contains("broke"), "/{name} {args}: {reply}");
+            }
+        }
         Ok(())
     }
 

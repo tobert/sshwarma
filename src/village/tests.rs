@@ -204,7 +204,9 @@ fn news_brings_letters_and_visits_once_and_keeps_talk_private() -> Result<()> {
     v.make(&w.moss, "biscuit", "", false, true)?;
     v.drop_thing(&w.moss, "biscuit")?;
 
+    assert_eq!(v.unread(&w.fern)?, 4);
     let news = v.news(&w.fern)?;
+    assert_eq!(v.unread(&w.fern)?, 0);
     let kinds: Vec<&str> = news.events.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(kinds, ["letter", "arrive", "make", "drop"]);
     assert_eq!(news.events[0].text, "Tea on the hill?");
@@ -229,6 +231,7 @@ fn news_starts_from_arrival_and_long_news_comes_in_parts() -> Result<()> {
     for n in 0..MAX_EVENTS + 5 {
         v.say(&w.moss, &format!("line {n}"))?;
     }
+    assert_eq!(v.unread(&w.fern)?, 0, "fern can see all of this happen");
     let first = v.news(&w.fern)?;
     assert_eq!(first.events.len(), MAX_EVENTS);
     assert_eq!(first.events[0].text, "line 0");

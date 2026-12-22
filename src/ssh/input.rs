@@ -1,10 +1,12 @@
 //! Input handling and command dispatch
 
-use crate::db::rows::Row;
+use crate::actions;
 use crate::interp::{self, Input};
-use anyhow::Result;
+use crate::village::Refusal;
+use anyhow::{Context, Result};
 use russh::server::Session;
 use russh::ChannelId;
+use serde_json::json;
 
 use super::handler::SshHandler;
 
@@ -27,41 +29,24 @@ impl SshHandler {
             }
 
             Input::Chat(message) => {
-                self.handle_chat(channel, session, &message).await?;
+                self.handle_chat(&message).await?;
             }
         }
 
         Ok(())
     }
 
-    /// Handle chat message (add to room buffer)
-    async fn handle_chat(
-        &mut self,
-        _channel: ChannelId,
-        _session: &mut Session,
-        message: &str,
-    ) -> Result<()> {
-        let Some(ref username) = self.username else {
-            self.push_error("Not authenticated").await;
-            return Ok(());
-        };
-
-        let Some(room_name) = self.current_room().await else {
-            self.push_error("Not in a room. Use /join <room>").await;
-            return Ok(());
-        };
-
-        // Get buffer
-        let buffer = self.state.db.get_or_create_room_buffer(&room_name)?;
-
-        // Get agent
-        let agent = self.state.db.get_or_create_human_agent(username)?;
-
-        // Add message row
-        let mut row = Row::message(&buffer.id, &agent.id, message, false);
-        self.state.db.append_row(&mut row)?;
-
-        Ok(())
+    async fn handle_chat(&mut self, message: &str) -> Result<()> {
+        let actor_id = self.actor_id.as_deref().context("not logged in")?;
+        let said = actions::perform(&self.state, actor_id, "say", json!({"text": message}));
+        match said {
+            Ok(_) => Ok(()),
+            Err(err) if err.is::<Refusal>() => {
+                self.push_error(err.to_string()).await;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Dispatch a slash command via Lua command system

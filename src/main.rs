@@ -3,18 +3,16 @@
 use anyhow::{Context, Result};
 use russh::server::Server as _;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tracing::{info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use sshwarma::config::Config;
-use sshwarma::db::Database;
 use sshwarma::lua::{start_watcher, LuaReloadSender};
 use sshwarma::paths;
 use sshwarma::ssh::SshServer;
 use sshwarma::state::SharedState;
-use sshwarma::world::World;
+use sshwarma::village::Village;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -38,46 +36,21 @@ async fn main() -> Result<()> {
         ..Default::default()
     };
 
-    // Initialize database
-    info!("opening database at {}", config.db_path);
-    let db = Database::open(&config.db_path).context("failed to open database")?;
-
-    // Bootstrap world structure (creates lobby, internal tools, etc.)
-    db.bootstrap_world().context("failed to bootstrap world")?;
-
-    // Check users
-    let users = db.list_users()?;
-    if users.is_empty() {
+    info!("opening the village at {}", config.db_path);
+    let village = Village::open(&config.db_path)?;
+    let accounts = village.accounts()?;
+    if accounts.is_empty() {
         warn!("nobody can log in yet: add a person with sshwarma-admin, no restart needed");
     } else {
-        info!("{} users registered", users.len());
+        info!("{} people and agents can log in", accounts.len());
     }
 
-    // Load rooms from database
-    let mut world = World::new();
-    let saved_rooms = db.get_all_rooms()?;
-    for room_info in &saved_rooms {
-        world.create_room(room_info.name.clone());
-        if let Some(room) = world.get_room_mut(&room_info.name) {
-            room.description = room_info.description.clone();
-        }
-    }
-    info!("{} rooms loaded from database", saved_rooms.len());
-
-    // Wrap in Arc for sharing
-    let world = Arc::new(RwLock::new(world));
-    let db = Arc::new(db);
     // Create Lua hot reload broadcaster and start filesystem watcher
     let lua_reload = LuaReloadSender::new();
     let _lua_watcher =
         start_watcher(lua_reload.clone()).context("failed to start Lua filesystem watcher")?;
 
-    let state = Arc::new(SharedState {
-        world: world.clone(),
-        db: db.clone(),
-        config: config.clone(),
-        lua_reload,
-    });
+    let state = Arc::new(SharedState::new(village, config.clone(), lua_reload));
 
     // Start SSH server
     let mut server = SshServer { state };
