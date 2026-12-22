@@ -1,24 +1,16 @@
-//! sshwarma - SSH-accessible collaborative space for humans and models
-//!
-//! A MUD-style REPL where users connect via SSH and collaborate with
-//! AI models in shared rooms. Plain text is chat, /commands control
-//! navigation and tools, @mentions address models.
+//! sshwarma: a small shared text world for friends and their agents, over SSH
 
 use anyhow::{Context, Result};
 use russh::server::Server as _;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tracing::{info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use sshwarma::config::{Config, ModelsConfig};
+use sshwarma::config::Config;
 use sshwarma::db::Database;
-use sshwarma::llm::LlmClient;
 use sshwarma::lua::{start_watcher, LuaReloadSender};
-use sshwarma::mcp::McpManager;
-use sshwarma::mcp_server::{self, McpServerState};
-use sshwarma::model::ModelRegistry;
 use sshwarma::paths;
 use sshwarma::ssh::SshServer;
 use sshwarma::state::SharedState;
@@ -58,22 +50,6 @@ async fn main() -> Result<()> {
         info!("{} users registered", users.len());
     }
 
-    // Load models configuration
-    let models_config =
-        ModelsConfig::load(&config.models_config_path).context("failed to load models config")?;
-
-    // Initialize LLM client (set OLLAMA_HOST for local models)
-    info!(
-        "initializing LLM client (ollama: {})",
-        models_config.ollama_endpoint
-    );
-    let llm = LlmClient::with_ollama_endpoint(&models_config.ollama_endpoint)
-        .context("failed to create LLM client")?;
-
-    // Build model registry from config
-    let models = ModelRegistry::from_config(&models_config);
-    info!("{} models registered", models.list().len());
-
     // Load rooms from database
     let mut world = World::new();
     let saved_rooms = db.get_all_rooms()?;
@@ -88,10 +64,6 @@ async fn main() -> Result<()> {
     // Wrap in Arc for sharing
     let world = Arc::new(RwLock::new(world));
     let db = Arc::new(db);
-    let llm = Arc::new(llm);
-    let models = Arc::new(models);
-    let mcp = Arc::new(McpManager::new());
-
     // Create Lua hot reload broadcaster and start filesystem watcher
     let lua_reload = LuaReloadSender::new();
     let _lua_watcher =
@@ -101,113 +73,8 @@ async fn main() -> Result<()> {
         world: world.clone(),
         db: db.clone(),
         config: config.clone(),
-        llm: llm.clone(),
-        models: models.clone(),
-        mcp,
         lua_reload,
     });
-
-    // Run Lua startup script (can configure MCP connections, etc.)
-    {
-        use sshwarma::lua::LuaRuntime;
-
-        info!("creating Lua runtime for startup script");
-        let lua = LuaRuntime::new().context("failed to create Lua runtime for startup")?;
-        info!("setting shared state for startup script");
-        lua.tool_state().set_shared_state(Some(state.clone()));
-
-        info!("running startup script...");
-        match lua.run_startup_script() {
-            Ok(true) => info!("startup script executed successfully"),
-            Ok(false) => info!("no startup script found (create ~/.config/sshwarma/startup.lua)"),
-            Err(e) => warn!("startup script failed: {}", e),
-        }
-        info!("startup script phase complete");
-    }
-
-    // Start MCP server for Claude Code
-    if config.mcp_server_port > 0 {
-        use sshwarma::lua::{register_mcp_tool_registration, LuaRuntime};
-        use sshwarma::mcp_server::McpToolRegistry;
-
-        // Create the shared Lua tool registry
-        let tool_registry = Arc::new(McpToolRegistry::new());
-
-        // Create a LuaRuntime for the MCP server with full tool state
-        let mcp_lua = LuaRuntime::new().context("failed to create Lua runtime for MCP server")?;
-        mcp_lua.tool_state().set_shared_state(Some(state.clone()));
-
-        // Register the MCP tool registration function so Lua can register tools
-        register_mcp_tool_registration(mcp_lua.lua(), tool_registry.clone())
-            .context("failed to register MCP tool registration function")?;
-
-        // Without this script clients would connect and find almost no tools, so do not start.
-        mcp_lua
-            .run_mcp_init_script()
-            .context("failed to register MCP tools")?;
-
-        let mcp_state = Arc::new(McpServerState {
-            world: world.clone(),
-            db: db.clone(),
-            llm: llm.clone(),
-            models: models.clone(),
-            lua_runtime: Arc::new(Mutex::new(mcp_lua)),
-            shared_state: state.clone(),
-            tool_registry,
-        });
-        let _mcp_handle = mcp_server::start_mcp_server(config.mcp_server_port, mcp_state).await?;
-        info!(port = config.mcp_server_port, "MCP server started");
-    }
-
-    // Spawn background task to sync MCP tools to things table
-    {
-        use sshwarma::mcp::McpEvent;
-
-        let state = state.clone();
-        let mut events = state.mcp.subscribe();
-
-        tokio::spawn(async move {
-            loop {
-                match events.recv().await {
-                    Some(McpEvent::Connected { name, .. })
-                    | Some(McpEvent::ToolsRefreshed { name, .. }) => {
-                        // Get tools for this MCP
-                        let tools = state.mcp.list_tools().await;
-                        let mcp_tools: Vec<_> = tools
-                            .iter()
-                            .filter(|t| t.source == name)
-                            .map(|t| (t.name.clone(), t.description.clone()))
-                            .collect();
-
-                        if !mcp_tools.is_empty() {
-                            match state.db.sync_mcp_tools(&name, &mcp_tools) {
-                                Ok(count) => {
-                                    if count > 0 {
-                                        info!(mcp = %name, count, "synced MCP tools to things");
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!(mcp = %name, error = %e, "failed to sync MCP tools");
-                                }
-                            }
-                        }
-                    }
-                    Some(McpEvent::Removed { name }) => {
-                        // Mark all tools from this MCP as unavailable
-                        let prefix = format!("{}:*", name);
-                        if let Ok(tools) = state.db.find_things_by_qualified_name(&prefix) {
-                            for tool in tools {
-                                let _ = state.db.set_thing_available(&tool.id, false);
-                            }
-                            info!(mcp = %name, "marked MCP tools unavailable");
-                        }
-                    }
-                    Some(_) => {}  // Ignore other events
-                    None => break, // Channel closed
-                }
-            }
-        });
-    }
 
     // Start SSH server
     let mut server = SshServer { state };

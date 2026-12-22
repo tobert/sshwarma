@@ -12,8 +12,6 @@ local topics = {
     fun     = { doc = "help.fun",     desc = "Functional programming, lazy iterators" },
     str     = { doc = "help.str",     desc = "String utilities (split, strip, join)" },
     inspect = { doc = "help.inspect", desc = "Pretty-print tables for debugging" },
-    -- System
-    tools   = { doc = "help.tools",   desc = "MCP tool reference and patterns" },
     -- Features
     room    = { doc = "help.room",    desc = "Room navigation, vibes, exits" },
 }

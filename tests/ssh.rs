@@ -10,10 +10,7 @@ use tokio::sync::RwLock;
 
 use sshwarma::config::Config;
 use sshwarma::db::Database;
-use sshwarma::llm::LlmClient;
 use sshwarma::lua::LuaReloadSender;
-use sshwarma::mcp::McpManager;
-use sshwarma::model::ModelRegistry;
 use sshwarma::ssh::SshServer;
 use sshwarma::state::SharedState;
 use sshwarma::world::World;
@@ -39,9 +36,6 @@ async fn start_server() -> Result<(Arc<Database>, std::net::SocketAddr)> {
         world: Arc::new(RwLock::new(World::new())),
         db: db.clone(),
         config: Config::default(),
-        llm: Arc::new(LlmClient::new()?),
-        models: Arc::new(ModelRegistry::new()),
-        mcp: Arc::new(McpManager::new()),
         lua_reload: LuaReloadSender::new(),
     });
     let config = Arc::new(russh::server::Config {

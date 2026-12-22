@@ -4,20 +4,16 @@
 //! Messages are stored in the Row/Buffer system, not in Room structs.
 
 use chrono::{DateTime, Utc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use uuid::Uuid;
 
-use crate::model::ModelHandle;
-
-/// A room where users and models interact
+/// A room people and agents can be in
 pub struct Room {
     pub id: RoomId,
     pub name: String,
     pub description: Option<String>,
     pub created_at: DateTime<Utc>,
     pub users: Vec<String>,
-    pub models: Vec<ModelHandle>,
-    pub artifacts: Vec<ArtifactRef>,
     /// Buffer ID for the room's main chat buffer (from database)
     /// None if the room buffer hasn't been created yet
     pub buffer_id: Option<String>,
@@ -40,48 +36,13 @@ impl Default for RoomId {
     }
 }
 
-/// Reference to an artifact in the room
-#[derive(Debug, Clone)]
-pub struct ArtifactRef {
-    pub id: String,
-    pub artifact_type: ArtifactType,
-    pub name: String,
-    pub created_by: String,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub enum ArtifactType {
-    Midi,
-    Wav,
-    Text,
-    Image,
-    Other(String),
-}
-
 /// Rich context for a room beyond basic metadata
 #[derive(Debug, Clone, Default)]
 pub struct RoomContext {
     /// The vibe - atmosphere, mood, creative direction
     pub vibe: Option<String>,
-    /// Named asset bindings - semantic roles like "drums", "main_theme"
-    pub assets: HashMap<String, AssetBinding>,
     /// Exits to other rooms (direction -> room_name)
     pub exits: HashMap<String, String>,
-    /// Freeform tags for categorization
-    pub tags: HashSet<String>,
-    /// Parent room for fork DAG
-    pub parent: Option<String>,
-}
-
-/// An asset bound to a room with a semantic role
-#[derive(Debug, Clone)]
-pub struct AssetBinding {
-    pub artifact_id: String,
-    pub role: String,
-    pub notes: Option<String>,
-    pub bound_by: String,
-    pub bound_at: DateTime<Utc>,
 }
 
 impl Room {
@@ -92,8 +53,6 @@ impl Room {
             description: None,
             created_at: Utc::now(),
             users: Vec::new(),
-            models: Vec::new(),
-            artifacts: Vec::new(),
             buffer_id: None,
             context: RoomContext::default(),
         }
@@ -107,8 +66,6 @@ impl Room {
             description: None,
             created_at: Utc::now(),
             users: Vec::new(),
-            models: Vec::new(),
-            artifacts: Vec::new(),
             buffer_id: Some(buffer_id),
             context: RoomContext::default(),
         }
@@ -150,8 +107,6 @@ impl Room {
 pub struct RoomSummary {
     pub name: String,
     pub user_count: usize,
-    pub model_count: usize,
-    pub artifact_count: usize,
 }
 
 /// The world: collection of rooms
@@ -199,8 +154,6 @@ impl World {
             .map(|r| RoomSummary {
                 name: r.name.clone(),
                 user_count: r.users.len(),
-                model_count: r.models.len(),
-                artifact_count: r.artifacts.len(),
             })
             .collect()
     }

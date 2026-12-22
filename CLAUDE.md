@@ -1,37 +1,34 @@
 # sshwarma - Coding Agent Context
 
-MUD-inspired collaboration space for humans, models, and tools. SSH for humans (port 2222), MCP for agents (port 2223). Rooms with vibes, journals, and tool access.
+A small shared text world for friends and their agents, over SSH (port 2222). `docs/design/village.md` is the design and
+says what is being built next. Agents (MCP over SSH) and the world model are not built yet.
 
 ## Architecture Overview
 
 ```
-SSH (russh:2222) ──┐                    ┌── MCP Clients (holler, exa, etc.)
-                   ├──► Shared World ◄──┤
-MCP (rmcp:2223) ───┘    (SQLite)        └── LLM Backends (ollama, anthropic, etc.)
-                            │
-                    Lua Runtime (mlua/Luau)
-                    - Screen rendering
-                    - Input handling
-                    - Context composition
+SSH (russh:2222) ──► handler ──► ops ──► World (memory) + SQLite
+                        │
+                Lua Runtime (mlua/Luau), one per session
+                - Screen rendering, input, slash commands
 ```
+
+SSH keys are the only login. `sshwarma-admin` adds people and keys (`src/db/keys.rs`).
+Lua here is ours, for the terminal. Players do not get to run code on the server.
 
 ## Source Layout
 
 ```
 src/
-├── ssh/           # SSH handler, screen rendering, input, streaming
-├── db/            # SQLite: agents, buffers, rows, rooms, rules, scripts
-├── lua/           # LuaRuntime, tools API, render, mcp_bridge
+├── ssh/           # SSH handler, screen refresh, input
+├── db/            # SQLite: agents, keys, buffers, rows, rooms
+├── lua/           # LuaRuntime, tools API, dirty tracking, hot reload
 ├── ui/            # RenderBuffer, DrawContext (Rust side)
-├── mcp/           # MCP client connections
 ├── embedded/      # Lua source (see below)
+├── bin/           # sshwarma-admin, sshtest
 ├── main.rs        # Entry point
 ├── state.rs       # SharedState
-├── llm.rs         # LLM client (rig)
-├── model.rs       # ModelRegistry
-├── internal_tools.rs  # Tools for @mentioned models
-├── mcp_server.rs  # MCP server for Claude Code
-└── ops.rs         # Pure business logic
+└── ops.rs         # Operations on the world, shared by every interface
+tests/ssh.rs       # Real SSH clients against a real server
 ```
 
 ### Embedded Lua (`src/embedded/`)
@@ -40,7 +37,6 @@ src/
 embedded/
 ├── init.lua       # Module loader, searcher
 ├── screen.lua     # Main render loop, on_tick, display_width
-├── wrap.lua       # LLM context composition
 ├── ui/
 │   ├── bars.lua   # Bar definitions, layout
 │   ├── layout.lua # 1-indexed row computation
@@ -124,29 +120,20 @@ Use `git -C /path/to/repo` for precision.
 ```bash
 cargo test                    # All tests
 cargo test lua::              # Specific module
-cargo test --test e2e         # E2E tests (MCP server)
+cargo test --test ssh           # Real SSH clients playing in the terminal
 ```
 
 ## Tools API (Lua)
 
-~90 functions exposed via `tools.*`. Key categories:
+Everything our Lua can ask of Rust is in `tools.*`, defined in `src/lua/tools.rs`:
 
 | Category | Functions |
 |----------|-----------|
-| State | `look`, `who`, `exits`, `vibe`, `session`, `rooms` |
-| History | `history`, `history_tools`, `history_stats` |
-| Journal | `journal`, `journal_add`, `inspirations`, `inspire` |
-| Navigation | `join`, `leave`, `go`, `create`, `fork`, `dig` |
+| State | `look`, `who`, `status`, `exits`, `vibe`, `session`, `rooms`, `current_user`, `history` |
+| World | `join`, `leave`, `go`, `create`, `dig`, `set_vibe` |
 | Input | `input`, `set_input`, `set_cursor_pos` |
-| Display | `mark_dirty`, `display_width`, `truncate` |
-| MCP | `mcp_call`, `mcp_result`, `mcp_connections`, `mcp_tools` |
-| Things | `things_get`, `things_find`, `equipped_list`, `equip` |
-| Prompts | `prompts`, `prompt_set`, `prompt_push`, `get_prompt` |
-| Rules | `rules`, `rules_add`, `rules_del` |
-| Cache | `kv_get`, `kv_set`, `kv_delete` |
-| Logging | `log_info`, `log_warn`, `log_error`, `notify` |
-
-Full signatures: `src/lua/tools.rs`
+| Display | `mark_dirty`, `display_width`, `notify`, `clear_notifications` |
+| Logging | `log_info`, `log_warn`, `log_error`, `log_debug` |
 
 ## Key Patterns
 
@@ -164,26 +151,16 @@ let my_fn = lua.create_function(|_, ()| Ok("result"))?;
 tools.set("my_func", my_fn)?;
 ```
 
-### Adding an Internal Tool (for models)
-
-1. Add struct in `src/internal_tools.rs` implementing `rig::tool::Tool`
-2. Register in `build_tools()`
-
 ## Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SSHWARMA_LISTEN_ADDR` | `0.0.0.0:2222` | SSH listen address |
-| `SSHWARMA_MCP_PORT` | `2223` | MCP server port |
 | `SSHWARMA_DB` | XDG data dir | SQLite path |
-
-Backend API keys: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`
 
 ## Dependencies
 
 - **russh** — SSH server
-- **rmcp** — MCP client/server
-- **rig** — LLM orchestration
 - **mlua** — Lua (Luau flavor)
 - **rusqlite** — SQLite
 - **tokio** — Async runtime

@@ -87,7 +87,7 @@ bars.define("status", {
     position = "bottom",
     priority = 50,
     height = 1,
-    items = {"username", "mcp_status", "tool_stats", "spacer", "participants", "spinner", "duration", "mode_indicator"},
+    items = {"username", "spacer", "participants", "spinner", "duration", "mode_indicator"},
     style = {bg = M.colors.status},
 })
 
@@ -220,69 +220,17 @@ bars.item("username", function(_state, _width)
     }
 end)
 
--- MCP status - connected servers / total tools
-bars.item("mcp_status", function(_state, _width)
-    local C = M.colors
-    local servers = tools and tools.mcp_list and tools.mcp_list() or {}
-
-    local connected = 0
-    local total_tools = 0
-    local has_error = false
-
-    for _, srv in ipairs(servers) do
-        if srv.state == "connected" then
-            connected = connected + 1
-            total_tools = total_tools + (srv.tools or 0)
-        elseif srv.error then
-            has_error = true
-        end
-    end
-
-    if #servers == 0 then
-        return {}
-    end
-
-    local icon_color = has_error and C.warning or C.mcp
-    return {
-        {text = " ⚡", style = {fg = icon_color, bg = C.status}},
-        {text = string.format("%d/%d", connected, total_tools), style = {fg = C.mcp, bg = C.status}},
-        {text = " ", style = {bg = C.status}},
-    }
-end)
-
--- Tool call stats for current room
-bars.item("tool_stats", function(_state, _width)
-    local C = M.colors
-    local stats = tools and tools.history_stats and tools.history_stats() or {}
-    local total = stats.total or 0
-
-    if total == 0 then
-        return {}
-    end
-
-    return {
-        {text = "⚙", style = {fg = C.tools, bg = C.status}},
-        {text = tostring(total), style = {fg = C.tools, bg = C.status}},
-        {text = " ", style = {bg = C.status}},
-    }
-end)
-
--- Activity spinner - animated when model is working
+-- Activity spinner - animated when someone here is thinking
 bars.item("spinner", function(state, _width)
     local C = M.colors
     local session = state.session or {}
     local participants = state.participants or {}
 
-    -- Check if any model is active
-    local model_active = false
+    local active = false
     for _, p in ipairs(participants) do
-        if p.kind == "model" and p.active then
-            model_active = true
-            break
-        end
+        active = active or p.active
     end
-
-    if not model_active then
+    if not active then
         return {}
     end
 
@@ -305,38 +253,10 @@ bars.item("participants", function(state, _width)
     local C = M.colors
     local segs = {}
 
-    local users = 0
-    local models = 0
-    local active_model = nil
-
-    for _, p in ipairs(participants) do
-        if p.kind == "model" then
-            models = models + 1
-            if p.active then
-                active_model = p.name
-            end
-        else
-            users = users + 1
-        end
-    end
-
-    -- Transition to accent section for participant counts
     table.insert(segs, {text = ARROW_LEFT, style = {fg = C.status2, bg = C.status}})
     table.insert(segs, {text = " 👤", style = {fg = C.blue, bg = C.status2}})
-    table.insert(segs, {text = tostring(users), style = {fg = C.blue, bg = C.status2}})
+    table.insert(segs, {text = tostring(#participants), style = {fg = C.blue, bg = C.status2}})
     table.insert(segs, {text = " ", style = {bg = C.status2}})
-
-    -- Model count with icon
-    table.insert(segs, {text = "🤖", style = {fg = C.magenta, bg = C.status2}})
-    table.insert(segs, {text = tostring(models), style = {fg = C.magenta, bg = C.status2}})
-    table.insert(segs, {text = " ", style = {bg = C.status2}})
-
-    -- Active model name if working
-    if active_model then
-        table.insert(segs, {text = "◈", style = {fg = C.orange, bg = C.status2}})
-        table.insert(segs, {text = active_model, style = {fg = C.orange, bg = C.status2, bold = true}})
-        table.insert(segs, {text = " ", style = {bg = C.status2}})
-    end
 
     -- Transition back
     table.insert(segs, {text = ARROW_RIGHT, style = {fg = C.status2, bg = C.status}})
@@ -489,12 +409,10 @@ function M.build_display_lines(messages, width, my_name)
     local prefix_width = 0
     local C = M.colors
 
-    -- Calculate max author width (for regular messages only)
+    -- Calculate max author width
     for _, msg in ipairs(messages) do
-        if not msg.is_tool_call and not msg.is_tool_result then
-            local author = msg.author or "???"
-            prefix_width = math.max(prefix_width, M.display_width(author) + 3)
-        end
+        local author = msg.author or "???"
+        prefix_width = math.max(prefix_width, M.display_width(author) + 3)
     end
 
     local content_width = width - prefix_width
@@ -506,81 +424,24 @@ function M.build_display_lines(messages, width, my_name)
     for _, msg in ipairs(messages) do
         local author = msg.author or "???"
         local content = msg.content or ""
-        local is_model = msg.is_model
-        local is_streaming = msg.is_streaming
-        local is_tool_call = msg.is_tool_call
-        local is_tool_result = msg.is_tool_result
+        local nick_color = C.nick
+        if author == my_name then
+            nick_color = C.self
+        elseif author == "system" then
+            nick_color = C.system
+        end
 
-        -- Handle tool calls and results specially
-        if is_tool_call then
-            local tool_name = msg.tool_name or content
-            local display_text = "🔧 " .. tool_name
+        local wrapped = M.wrap_text(content, content_width)
+
+        for i, line_text in ipairs(wrapped) do
             table.insert(display_lines, {
-                text = display_text,
-                nick_color = C.tools,
-                is_first_line = true,
-                is_last_line = true,
-                is_streaming = false,
-                is_tool_call = true,
-                prefix_width = 0,  -- No author prefix for tools
-                author = nil,
+                text = line_text,
+                nick_color = nick_color,
+                is_first_line = (i == 1),
+                prefix_width = prefix_width,
+                author = (i == 1) and author or nil,
                 row_id = msg.row_id,
-                collapsed = msg.collapsed,
-                italic = true,
             })
-        elseif is_tool_result then
-            local tool_name = msg.tool_name or "tool"
-            local success = msg.tool_success
-            local icon = (success == false) and "✗" or "✓"
-            local result_color = (success == false) and C.error or C.success
-
-            -- Format: ✓ tool_name: result (truncated)
-            local result_preview = content
-            if #result_preview > 60 then
-                result_preview = result_preview:sub(1, 57) .. "..."
-            end
-            -- Clean up newlines for preview
-            result_preview = result_preview:gsub("\n", " "):gsub("%s+", " ")
-
-            local display_text = icon .. " " .. tool_name .. ": " .. result_preview
-            table.insert(display_lines, {
-                text = display_text,
-                nick_color = result_color,
-                is_first_line = true,
-                is_last_line = true,
-                is_streaming = false,
-                is_tool_result = true,
-                prefix_width = 0,  -- No author prefix for tools
-                author = nil,
-                row_id = msg.row_id,
-                collapsed = msg.collapsed,
-                italic = true,
-            })
-        else
-            -- Regular message handling
-            local nick_color = C.nick
-            if author == my_name then
-                nick_color = C.self
-            elseif is_model then
-                nick_color = C.model
-            elseif author == "system" then
-                nick_color = C.system
-            end
-
-            local wrapped = M.wrap_text(content, content_width)
-
-            for i, line_text in ipairs(wrapped) do
-                table.insert(display_lines, {
-                    text = line_text,
-                    nick_color = nick_color,
-                    is_first_line = (i == 1),
-                    is_last_line = (i == #wrapped),
-                    is_streaming = is_streaming,
-                    prefix_width = prefix_width,
-                    author = (i == 1) and author or nil,
-                    row_id = msg.row_id,
-                })
-            end
         end
     end
 
@@ -607,29 +468,17 @@ function M.render_chat(ctx, display_lines, page_name, height)
             local y = i - start_line
             local x = 0
 
-            -- Tool rows have no author prefix, render with their own styling
-            if line.is_tool_call or line.is_tool_result then
-                local style = {fg = line.nick_color, italic = true}
-                ctx:print(x, y, line.text, style)
+            if line.is_first_line and line.author then
+                ctx:print(x, y, "<", {fg = C.dim})
+                x = x + 1
+                ctx:print(x, y, line.author, {fg = line.nick_color})
+                x = x + M.display_width(line.author)
+                ctx:print(x, y, "> ", {fg = C.dim})
+                x = x + 2
             else
-                -- Regular message with author prefix
-                if line.is_first_line and line.author then
-                    ctx:print(x, y, "<", {fg = C.dim})
-                    x = x + 1
-                    ctx:print(x, y, line.author, {fg = line.nick_color})
-                    x = x + M.display_width(line.author)
-                    ctx:print(x, y, "> ", {fg = C.dim})
-                    x = x + 2
-                else
-                    x = line.prefix_width or 0
-                end
-
-                local text = line.text
-                if line.is_streaming and line.is_last_line then
-                    text = text .. " ◌"
-                end
-                ctx:print(x, y, text)
+                x = line.prefix_width or 0
             end
+            ctx:print(x, y, line.text)
         end
     end
 
@@ -646,7 +495,7 @@ end
 -- ==========================================================================
 
 M.help_content = [[
-sshwarma - collaborative rooms for humans and models
+sshwarma - a small world to build together
 
 Navigation (Normal Mode):
   j/k or ↑/↓    Scroll content
@@ -737,13 +586,12 @@ function M.fetch_state()
     }
 
     local ok, status = pcall(function()
-        return sshwarma and sshwarma.call and sshwarma.call("status", {})
+        return tools and tools.status and tools.status()
     end)
 
     if ok and status then
         state.room = status.room or {}
         state.participants = status.participants or {}
-        state.session = status.session or {}
         state.exits = status.exits or {}
     end
 
@@ -876,9 +724,6 @@ function on_tick(dirty_tags, tick, ctx)
     end
 end
 
--- Track last-run tick for each UI background hook
-local hook_last_run = {}
-
 function background(tick)
     -- Mark status dirty every 2 seconds (4 ticks at 500ms)
     if tick % 4 == 0 then
@@ -886,61 +731,7 @@ function background(tick)
             tools.mark_dirty("status")
         end
     end
-
-    -- Run hook:background:ui things (session-tied, only when room is viewed)
-    local session = tools.session and tools.session()
-    if not session or not session.room_id then
-        return
-    end
-
-    local hooks = tools.get_room_equipment and tools.get_room_equipment(session.room_id, "hook:background:ui")
-    if not hooks or #hooks == 0 then
-        return
-    end
-
-    local tick_ms = 500  -- Each tick is 500ms
-    local current_time = tick * tick_ms
-
-    for _, hook in ipairs(hooks) do
-        -- Parse interval from config (default 500ms = every tick)
-        local interval_ms = 500
-        if hook.config then
-            local ok, config = pcall(function()
-                return require("cjson") and require("cjson").decode(hook.config)
-            end)
-            if not ok then
-                -- Try simpler JSON parsing
-                local ms = hook.config:match('"interval_ms"%s*:%s*(%d+)')
-                if ms then interval_ms = tonumber(ms) end
-            elseif config and config.interval_ms then
-                interval_ms = config.interval_ms
-            end
-        end
-
-        -- Check if this hook should run this tick
-        local last_run = hook_last_run[hook.thing_id] or 0
-        if current_time - last_run >= interval_ms then
-            hook_last_run[hook.thing_id] = current_time
-
-            -- Get and execute the thing's code
-            local thing = tools.thing_get_by_id and tools.thing_get_by_id(hook.thing_id)
-            if thing and thing.code then
-                local ok, result = pcall(function()
-                    return tools.execute_code(thing.code, {tick = tick})
-                end)
-                if not ok then
-                    tools.log_warn(string.format(
-                        "UI background hook %s failed: %s",
-                        hook.qualified_name or hook.thing_id,
-                        tostring(result)
-                    ))
-                end
-            end
-        end
-    end
 end
 
 -- Export to global for Rust access
 _G.screen = M
-
-return M

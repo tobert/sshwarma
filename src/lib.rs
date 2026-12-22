@@ -1,17 +1,12 @@
-//! sshwarma - SSH-accessible collaborative space for humans and models
+//! sshwarma: a small shared text world for friends and their agents, over SSH
 //!
 //! This library provides the core types and database for sshwarma.
 //! The main binary is in `main.rs`, admin CLI in `bin/sshwarma-admin.rs`.
 
 pub mod config;
 pub mod db;
-pub mod internal_tools;
 pub mod interp;
-pub mod llm;
 pub mod lua;
-pub mod mcp;
-pub mod mcp_server;
-pub mod model;
 pub mod ops;
 pub mod paths;
 pub mod player;

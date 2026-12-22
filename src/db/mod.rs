@@ -7,14 +7,9 @@ mod schema;
 
 pub mod agents;
 pub mod buffers;
-pub mod equipped;
-pub mod exits;
 pub mod keys;
 pub mod rooms;
 pub mod rows;
-pub mod scripts;
-pub mod things;
-pub mod view;
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
@@ -145,29 +140,6 @@ pub struct MessageRow {
     pub timestamp: String,
 }
 
-/// Legacy asset binding type - replaced by room_kv
-#[derive(Debug, Clone)]
-pub struct AssetBinding {
-    pub room: String,
-    pub role: String,
-    pub artifact_id: String,
-    pub notes: Option<String>,
-    pub bound_by: String,
-    pub bound_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// Legacy room prompt type - to be replaced
-#[derive(Debug, Clone)]
-pub struct RoomPrompt {
-    pub id: i64,
-    pub room: String,
-    pub name: String,
-    pub prompt: String,
-    pub content: String, // Alias for prompt
-    pub created_at: String,
-    pub created_by: Option<String>,
-}
-
 pub struct UserInfo {
     pub handle: String,
     pub created_at: String,
@@ -294,164 +266,9 @@ impl Database {
         Ok(())
     }
 
-    /// Get asset binding by role
-    pub fn get_asset_binding(&self, room: &str, role: &str) -> Result<Option<AssetBinding>> {
-        use chrono::{TimeZone, Utc};
-
-        if let Some(room_obj) = self.get_room_by_name(room)? {
-            let key = format!("asset.{}", role);
-            if let Some(value) = self.get_room_kv(&room_obj.id, &key)? {
-                // Parse JSON: {"artifact_id": "...", "notes": "...", "bound_by": "...", "bound_at": ms}
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&value) {
-                    let bound_at_ms = json["bound_at"].as_i64().unwrap_or(0);
-                    return Ok(Some(AssetBinding {
-                        room: room.to_string(),
-                        role: role.to_string(),
-                        artifact_id: json["artifact_id"].as_str().unwrap_or("").to_string(),
-                        notes: json["notes"].as_str().map(|s| s.to_string()),
-                        bound_by: json["bound_by"].as_str().unwrap_or("").to_string(),
-                        bound_at: Utc
-                            .timestamp_millis_opt(bound_at_ms)
-                            .single()
-                            .unwrap_or_else(Utc::now),
-                    }));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Bind an asset to a room role
-    pub fn bind_asset(
-        &self,
-        room: &str,
-        role: &str,
-        artifact_id: &str,
-        notes: Option<&str>,
-        bound_by: &str,
-    ) -> Result<()> {
-        if let Some(room_obj) = self.get_room_by_name(room)? {
-            let key = format!("asset.{}", role);
-            let json = serde_json::json!({
-                "artifact_id": artifact_id,
-                "notes": notes,
-                "bound_by": bound_by,
-                "bound_at": now_ms(),
-            });
-            self.set_room_kv(&room_obj.id, &key, Some(&json.to_string()))?;
-        }
-        Ok(())
-    }
-
-    /// Unbind an asset from a room role
-    pub fn unbind_asset(&self, room: &str, role: &str) -> Result<()> {
-        if let Some(room_obj) = self.get_room_by_name(room)? {
-            let key = format!("asset.{}", role);
-            self.delete_room_kv(&room_obj.id, &key)?;
-        }
-        Ok(())
-    }
-
-    /// List prompts for a room (stored as room-scoped scripts with "prompt." prefix)
-    pub fn list_prompts(&self, room: &str) -> Result<Vec<RoomPrompt>> {
-        use scripts::ScriptScope;
-
-        let scripts = self.list_scripts(ScriptScope::Room, Some(room))?;
-
-        let prompts = scripts
-            .into_iter()
-            .filter_map(|s| {
-                let short_name = s.module_path.strip_prefix("prompt.")?;
-                Some(RoomPrompt {
-                    id: 0,
-                    room: room.to_string(),
-                    name: short_name.to_string(),
-                    prompt: s.code.clone(),
-                    content: s.code,
-                    created_at: format_timestamp(s.created_at),
-                    created_by: s.description,
-                })
-            })
-            .collect();
-
-        Ok(prompts)
-    }
-
-    /// Add a prompt to a room
-    pub fn add_prompt(&self, room: &str, name: &str, prompt: &str) -> Result<()> {
-        use scripts::ScriptScope;
-
-        let module_path = format!("prompt.{}", name);
-        self.create_script(
-            ScriptScope::Room,
-            Some(room),
-            &module_path,
-            prompt,
-            "system",
-        )?;
-        Ok(())
-    }
-
-    /// Get a prompt from a room
-    pub fn get_prompt(&self, room: &str, name: &str) -> Result<Option<RoomPrompt>> {
-        use scripts::ScriptScope;
-
-        let module_path = format!("prompt.{}", name);
-        if let Some(script) =
-            self.get_current_script(ScriptScope::Room, Some(room), &module_path)?
-        {
-            Ok(Some(RoomPrompt {
-                id: 0,
-                room: room.to_string(),
-                name: name.to_string(),
-                prompt: script.code.clone(),
-                content: script.code,
-                created_at: format_timestamp(script.created_at),
-                created_by: script.description,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Delete a prompt from a room
-    pub fn delete_prompt(&self, room: &str, name: &str) -> Result<bool> {
-        use scripts::ScriptScope;
-
-        let module_path = format!("prompt.{}", name);
-        let deleted = self.delete_script(ScriptScope::Room, Some(room), &module_path)?;
-        Ok(deleted > 0)
-    }
-
-    /// Set (create or update) a prompt in a room
-    pub fn set_prompt(
-        &self,
-        room: &str,
-        name: &str,
-        content: &str,
-        created_by: &str,
-    ) -> Result<()> {
-        use scripts::ScriptScope;
-
-        let module_path = format!("prompt.{}", name);
-
-        // Check if script exists
-        if let Some(existing) =
-            self.get_current_script(ScriptScope::Room, Some(room), &module_path)?
-        {
-            // Update existing script (CoW)
-            self.update_script(&existing.id, content, created_by)?;
-        } else {
-            // Create new script
-            self.create_script(
-                ScriptScope::Room,
-                Some(room),
-                &module_path,
-                content,
-                created_by,
-            )?;
-        }
-        Ok(())
+    /// Create the lobby, where everyone arrives
+    pub fn bootstrap_world(&self) -> Result<()> {
+        self.ensure_room("lobby")
     }
 
     pub fn ensure_room(&self, room: &str) -> Result<()> {
@@ -493,81 +310,6 @@ impl Database {
         Ok(())
     }
 
-    /// Fork a room - create new room with copied KV and equipment
-    pub fn fork_room(&self, source: &str, new_name: &str) -> Result<()> {
-        if let Some(source_room) = self.get_room_by_name(source)? {
-            // Create new room
-            let new_room = rooms::Room::new(new_name);
-            self.insert_room(&new_room)?;
-
-            // Copy all KV pairs from source
-            let source_kv = self.get_all_room_kv(&source_room.id)?;
-            for (key, value) in source_kv {
-                self.set_room_kv(&new_room.id, &key, Some(&value))?;
-            }
-
-            // Set parent reference
-            self.set_room_kv(&new_room.id, "parent", Some(source))?;
-
-            // Copy room equipment (tools, hooks, commands)
-            self.copy_room_equipment(&source_room.id, &new_room.id)?;
-        }
-        Ok(())
-    }
-
-    /// Get room parent (for forked rooms)
-    pub fn get_parent(&self, room: &str) -> Result<Option<String>> {
-        if let Some(room_obj) = self.get_room_by_name(room)? {
-            self.get_room_kv(&room_obj.id, "parent")
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Get room tags
-    pub fn get_tags(&self, room: &str) -> Result<Vec<String>> {
-        if let Some(room_obj) = self.get_room_by_name(room)? {
-            if let Some(tags_json) = self.get_room_kv(&room_obj.id, "tags")? {
-                if let Ok(tags) = serde_json::from_str::<Vec<String>>(&tags_json) {
-                    return Ok(tags);
-                }
-            }
-        }
-        Ok(vec![])
-    }
-
-    /// List all asset bindings in a room
-    pub fn list_asset_bindings(&self, room: &str) -> Result<Vec<AssetBinding>> {
-        use chrono::{TimeZone, Utc};
-
-        if let Some(room_obj) = self.get_room_by_name(room)? {
-            let all_kv = self.get_all_room_kv(&room_obj.id)?;
-            let bindings = all_kv
-                .iter()
-                .filter(|(k, _)| k.starts_with("asset."))
-                .filter_map(|(k, v)| {
-                    let role = k.strip_prefix("asset.")?;
-                    let json = serde_json::from_str::<serde_json::Value>(v).ok()?;
-                    let bound_at_ms = json["bound_at"].as_i64().unwrap_or(0);
-                    Some(AssetBinding {
-                        room: room.to_string(),
-                        role: role.to_string(),
-                        artifact_id: json["artifact_id"].as_str().unwrap_or("").to_string(),
-                        notes: json["notes"].as_str().map(|s| s.to_string()),
-                        bound_by: json["bound_by"].as_str().unwrap_or("").to_string(),
-                        bound_at: Utc
-                            .timestamp_millis_opt(bound_at_ms)
-                            .single()
-                            .unwrap_or_else(Utc::now),
-                    })
-                })
-                .collect();
-            Ok(bindings)
-        } else {
-            Ok(vec![])
-        }
-    }
-
     /// List all users (human agents)
     pub fn list_users(&self) -> Result<Vec<UserInfo>> {
         use agents::AgentKind;
@@ -606,27 +348,6 @@ impl Database {
         }
 
         Ok(result)
-    }
-
-    pub fn get_room_navigation(&self, room: &str) -> Result<bool> {
-        // Default to allowing navigation
-        if let Some(room_obj) = self.get_room_by_name(room)? {
-            if let Some(val) = self.get_room_kv(&room_obj.id, "navigation")? {
-                return Ok(val != "false");
-            }
-        }
-        Ok(true)
-    }
-
-    pub fn set_room_navigation(&self, room: &str, enabled: bool) -> Result<()> {
-        if let Some(room_obj) = self.get_room_by_name(room)? {
-            self.set_room_kv(
-                &room_obj.id,
-                "navigation",
-                Some(if enabled { "true" } else { "false" }),
-            )?;
-        }
-        Ok(())
     }
 
     // =============================================================================

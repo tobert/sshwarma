@@ -6,7 +6,6 @@ mod handler;
 mod input;
 mod screen;
 mod session;
-mod streaming;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,7 +17,6 @@ use crate::state::SharedState;
 
 pub use handler::SshHandler;
 pub use session::SessionState;
-pub use streaming::RowUpdate;
 
 /// SSH server implementation
 #[derive(Clone)]

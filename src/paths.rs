@@ -10,7 +10,6 @@
 //! └── host_key
 //!
 //! ~/.config/sshwarma/          (XDG_CONFIG_HOME)
-//! ├── models.toml
 //! ├── screen.lua
 //! └── {user}.lua
 //! ```
@@ -21,7 +20,6 @@
 //! |----------|-------------|---------|
 //! | `SSHWARMA_DB` | Database path | `~/.local/share/sshwarma/sshwarma.db` |
 //! | `SSHWARMA_HOST_KEY` | Host key path | `~/.local/share/sshwarma/host_key` |
-//! | `SSHWARMA_MODELS_CONFIG` | Models config | `~/.config/sshwarma/models.toml` |
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -77,15 +75,6 @@ pub fn host_key_path() -> PathBuf {
         .unwrap_or_else(|_| data_dir().join("host_key"))
 }
 
-/// Get the models config path
-///
-/// Priority: `SSHWARMA_MODELS_CONFIG` env var > `config_dir()/models.toml`
-pub fn models_config_path() -> PathBuf {
-    std::env::var("SSHWARMA_MODELS_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| config_dir().join("models.toml"))
-}
-
 /// Ensure required directories exist
 ///
 /// Creates `data_dir()` and `config_dir()` if they don't exist.
@@ -114,7 +103,6 @@ pub fn log_paths() {
     info!("📂 config directory: {}", config_dir().display());
     info!("📂 database: {}", db_path().display());
     info!("📂 host key: {}", host_key_path().display());
-    info!("📂 models config: {}", models_config_path().display());
 }
 
 #[cfg(test)]
@@ -153,15 +141,6 @@ mod tests {
     }
 
     #[test]
-    fn test_env_var_override_models_config() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_path_env_vars();
-        env::set_var("SSHWARMA_MODELS_CONFIG", "/custom/models.toml");
-        assert_eq!(models_config_path(), PathBuf::from("/custom/models.toml"));
-        clear_path_env_vars();
-    }
-
-    #[test]
     fn test_xdg_data_home_override() {
         let _lock = ENV_LOCK.lock().unwrap();
         clear_path_env_vars();
@@ -177,10 +156,6 @@ mod tests {
         clear_path_env_vars();
         env::set_var("XDG_CONFIG_HOME", "/xdg/config");
         assert_eq!(config_dir(), PathBuf::from("/xdg/config/sshwarma"));
-        assert_eq!(
-            models_config_path(),
-            PathBuf::from("/xdg/config/sshwarma/models.toml")
-        );
         clear_path_env_vars();
     }
 }

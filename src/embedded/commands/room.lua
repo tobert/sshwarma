@@ -42,43 +42,6 @@ function M.create(args)
 end
 
 --------------------------------------------------------------------------------
--- /fork [name] - Fork current room (inherits vibe, assets)
---------------------------------------------------------------------------------
-
-function M.fork(args)
-    local new_name = args:match("^%s*(.-)%s*$")
-
-    if new_name == "" then
-        return { text = "Usage: /fork <new_room_name>", mode = "notification" }
-    end
-
-    local result = tools.fork(new_name)
-
-    if result.success then
-        local lines = {
-            string.format("Forked room as '%s'.\n", new_name),
-            "Inherited: vibe, tags, assets.\n\n"
-        }
-
-        if result.room then
-            table.insert(lines, string.format("=== %s ===\n", result.room.name))
-            if result.room.vibe then
-                table.insert(lines, string.format("\nVibe: %s\n", result.room.vibe))
-            end
-        end
-
-        page.show(new_name, table.concat(lines))
-        return {}
-    else
-        local err = result.error or "unknown error"
-        if err:find("not in a room") then
-            return { text = "You need to be in a room to fork.", mode = "notification" }
-        end
-        return { text = string.format("Error: %s", err), mode = "notification" }
-    end
-end
-
---------------------------------------------------------------------------------
 -- /vibe [text] - Get or set room vibe
 --------------------------------------------------------------------------------
 
@@ -148,32 +111,6 @@ function M.portal(args)
             }
         end
         return { text = string.format("Error: %s", err), mode = "notification" }
-    end
-end
-
---------------------------------------------------------------------------------
--- /nav [on|off] - Toggle model navigation for room
--- TODO: implement actual nav toggle when ops::set_room_navigation is exposed
---------------------------------------------------------------------------------
-
-function M.nav(args)
-    local setting = args:match("^%s*(.-)%s*$"):lower()
-
-    if setting == "" then
-        page.show("Navigation", "Model navigation setting.\n\nUse /nav on or /nav off to control whether models can navigate between rooms.\n\nNote: Full nav control coming soon.")
-        return {}
-    elseif setting == "on" then
-        return {
-            text = "Model navigation enabled.\nModels can now use navigation tools (join, leave, go).",
-            mode = "notification"
-        }
-    elseif setting == "off" then
-        return {
-            text = "Model navigation disabled.\nModels can no longer navigate between rooms.",
-            mode = "notification"
-        }
-    else
-        return { text = "Usage: /nav [on|off]", mode = "notification" }
     end
 end
 

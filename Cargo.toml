@@ -2,7 +2,7 @@
 name = "sshwarma"
 version = "0.1.0"
 edition = "2021"
-description = "MUD-inspired collaboration space for humans, models, and tools"
+description = "A small shared text world for friends and their agents, over SSH"
 license = "MIT"
 
 [dependencies]
@@ -12,24 +12,6 @@ rand = "0.8"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
-async-trait = "0.1"
-futures = "0.3"
-
-# MCP client/server via rmcp (official Rust SDK)
-# - client + transport-streamable-http-client-reqwest for connecting to holler
-# - server + transport-streamable-http-server for exposing tools to Claude Code
-rmcp = { version = "0.12", features = [
-    "client",
-    "server",
-    "macros",
-    "transport-streamable-http-client-reqwest",
-    "transport-streamable-http-server",
-    "transport-streamable-http-server-session",
-] }
-
-# LLM via rig (supports OpenAI, Anthropic, Ollama with native tool support)
-# Using git main for rmcp 0.12 compatibility (not yet released to crates.io)
-rig-core = { git = "https://github.com/0xPlaygrounds/rig.git", rev = "7d0f19d5", features = ["rmcp"] }
 
 # Persistence
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -40,7 +22,6 @@ serde_json = "1"
 
 # Error handling
 anyhow = "1"
-thiserror = "2"
 
 # Logging & Telemetry
 tracing = "0.1"
@@ -57,15 +38,9 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Utilities
 uuid = { version = "1", features = ["v4", "v7"] }
-toml = "0.8"
 
 # Filesystem watching for hot reload
 notify = "6"
-
-# HTTP server for MCP
-axum = "0.8"
-# HTTP client (for LLM timeouts — rig uses reqwest internally)
-reqwest = { version = "0.12", default-features = false }
 
 # Terminal output formatting
 crossterm = "0.28"
@@ -74,7 +49,6 @@ unicode-display-width = "0.3"
 # Lua scripting for HUD customization
 # send feature enables Send+Sync for Lua state (needed for async handlers)
 mlua = { version = "0.10", features = ["luau", "serialize", "send"] }
-tokio-util = { version = "0.7.17", features = ["rt"] }
 
 [features]
 default = []

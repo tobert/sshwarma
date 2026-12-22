@@ -5,8 +5,6 @@
 pub enum Input {
     /// /command [args]
     Command { name: String, args: String },
-    /// @model message
-    Mention { model: String, message: String },
     /// Plain chat text
     Chat(String),
     /// Empty input
@@ -27,12 +25,6 @@ pub fn parse(input: &str) -> Input {
             None => (rest.to_string(), String::new()),
         };
         Input::Command { name, args }
-    } else if let Some(rest) = input.strip_prefix('@') {
-        let (model, message) = match rest.find(' ') {
-            Some(pos) => (rest[..pos].to_string(), rest[pos + 1..].to_string()),
-            None => (rest.to_string(), String::new()),
-        };
-        Input::Mention { model, message }
     } else {
         Input::Chat(input.to_string())
     }
@@ -50,17 +42,6 @@ mod tests {
                 assert_eq!(args, "hootenanny");
             }
             _ => panic!("expected command"),
-        }
-    }
-
-    #[test]
-    fn test_parse_mention() {
-        match parse("@qwen-8b generate something cool") {
-            Input::Mention { model, message } => {
-                assert_eq!(model, "qwen-8b");
-                assert_eq!(message, "generate something cool");
-            }
-            _ => panic!("expected mention"),
         }
     }
 

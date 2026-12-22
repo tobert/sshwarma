@@ -2,7 +2,6 @@
 
 use crate::db::rows::Row;
 use crate::interp::{self, Input};
-use crate::status::Status;
 use anyhow::Result;
 use russh::server::Session;
 use russh::ChannelId;
@@ -24,11 +23,6 @@ impl SshHandler {
 
             Input::Command { name, args } => {
                 self.dispatch_command(channel, session, &name, &args)
-                    .await?;
-            }
-
-            Input::Mention { model, message } => {
-                self.handle_mention(channel, session, &model, &message)
                     .await?;
             }
 
@@ -66,114 +60,6 @@ impl SshHandler {
         // Add message row
         let mut row = Row::message(&buffer.id, &agent.id, message, false);
         self.state.db.append_row(&mut row)?;
-
-        Ok(())
-    }
-
-    /// Handle @mention (spawn model response)
-    async fn handle_mention(
-        &mut self,
-        _channel: ChannelId,
-        _session: &mut Session,
-        model_name: &str,
-        message: &str,
-    ) -> Result<()> {
-        let Some(ref player) = self.player else {
-            self.push_error("Not authenticated").await;
-            return Ok(());
-        };
-
-        if message.is_empty() {
-            self.push_error(format!("Usage: @{} <message>", model_name))
-                .await;
-            return Ok(());
-        }
-
-        // Look up model
-        let model = match self.state.models.get(model_name) {
-            Some(m) => m.clone(),
-            None => {
-                let available: Vec<_> = self
-                    .state
-                    .models
-                    .available()
-                    .iter()
-                    .map(|m| m.short_name.as_str())
-                    .collect();
-                self.push_error(format!(
-                    "Unknown model '{}'. Available: {}",
-                    model_name,
-                    available.join(", ")
-                ))
-                .await;
-                return Ok(());
-            }
-        };
-
-        let room_name = self.current_room().await;
-        let room_id = if let Some(ref name) = room_name {
-            self.state
-                .db
-                .get_room_by_name(name)
-                .ok()
-                .flatten()
-                .map(|r| r.id)
-        } else {
-            None
-        };
-        let username = player.username.clone();
-
-        // Add user's message to buffer
-        if let Some(ref room) = room_name {
-            let buffer = self.state.db.get_or_create_room_buffer(room)?;
-            let agent = self.state.db.get_or_create_human_agent(&username)?;
-            let mut row = Row::message(
-                &buffer.id,
-                &agent.id,
-                format!("@{}: {}", model_name, message),
-                false,
-            );
-            self.state.db.append_row(&mut row)?;
-        }
-
-        // Create placeholder row for model response
-        let placeholder_row_id = if let Some(ref room) = room_name {
-            let buffer = self.state.db.get_or_create_room_buffer(room)?;
-            let model_agent = self.state.db.get_or_create_model_agent(&model.short_name)?;
-            let mut row = Row::thinking(&buffer.id, &model_agent.id);
-            self.state.db.append_row(&mut row)?;
-            Some(row.id)
-        } else {
-            None
-        };
-
-        // Update session context with model and status
-        let agent = self
-            .state
-            .db
-            .get_agent_by_name(&username)?
-            .ok_or_else(|| anyhow::anyhow!("agent not found: {}", username))?;
-        self.with_lua(|lua| {
-            lua.tool_state()
-                .set_session_context(Some(crate::lua::SessionContext {
-                    agent_id: agent.id.clone(),
-                    model: Some(model.clone()),
-                    room_id: room_id.clone(),
-                }));
-            lua.tool_state()
-                .set_status(&model.short_name, Status::Thinking);
-        })
-        .await;
-
-        // Spawn background task for model response
-        self.spawn_model_response(
-            model,
-            message.to_string(),
-            username,
-            room_name,
-            placeholder_row_id,
-        )
-        .await?;
 
         Ok(())
     }
@@ -219,7 +105,6 @@ impl SshHandler {
             lua.tool_state()
                 .set_session_context(Some(crate::lua::SessionContext {
                     agent_id: agent.id,
-                    model: None,
                     room_id: room_id.clone(),
                 }));
         }

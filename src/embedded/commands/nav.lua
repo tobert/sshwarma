@@ -131,7 +131,7 @@ function M.exits(args)
 
     if not exits or next(exits) == nil then
         return {
-            text = "No exits. Use /dig <direction> to <room> to create one.",
+            text = "No exits. Use /portal <direction> <room> to create one.",
             mode = "notification"
         }
     end
@@ -187,33 +187,10 @@ function M.who(args)
         }
     end
 
-    -- Partition into users and models using luafun
-    local users = fun.iter(participants)
-        :filter(function(_, p) return not p.is_model end)
-        :map(function(_, p) return string.format("%s %s", p.glyph or "o", p.name) end)
-        :totable()
-
-    local models = fun.iter(participants)
-        :filter(function(_, p) return p.is_model end)
-        :map(function(_, p) return string.format("%s %s", p.glyph or "o", p.name) end)
-        :totable()
-
     local lines = {string.format("=== %s ===\n\n", room_name)}
-
-    if #users > 0 then
-        table.insert(lines, "Users:\n")
-        fun.iter(users):each(function(_, u)
-            table.insert(lines, string.format("  %s\n", u))
-        end)
-    end
-
-    if #models > 0 then
-        if #users > 0 then table.insert(lines, "\n") end
-        table.insert(lines, "Models:\n")
-        fun.iter(models):each(function(_, m)
-            table.insert(lines, string.format("  %s\n", m))
-        end)
-    end
+    fun.iter(participants):each(function(_, p)
+        table.insert(lines, string.format("  %s %s\n", p.glyph or "o", p.name))
+    end)
 
     page.show("Who", table.concat(lines))
     return {}
@@ -236,11 +213,7 @@ function format_look_output(room)
     end
 
     if room.users and #room.users > 0 then
-        table.insert(lines, string.format("\nUsers: %s\n", table.concat(room.users, ", ")))
-    end
-
-    if room.models and #room.models > 0 then
-        table.insert(lines, string.format("Models: %s\n", table.concat(room.models, ", ")))
+        table.insert(lines, string.format("\nHere: %s\n", table.concat(room.users, ", ")))
     end
 
     if room.exits and next(room.exits) then
@@ -274,11 +247,7 @@ function format_room_entry(room)
     end
 
     if room.users and #room.users > 0 then
-        table.insert(lines, string.format("\nUsers: %s\n", table.concat(room.users, ", ")))
-    end
-
-    if room.models and #room.models > 0 then
-        table.insert(lines, string.format("Models: %s\n", table.concat(room.models, ", ")))
+        table.insert(lines, string.format("\nHere: %s\n", table.concat(room.users, ", ")))
     end
 
     page.show(room.name, table.concat(lines))

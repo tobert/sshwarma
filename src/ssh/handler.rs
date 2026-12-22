@@ -2,19 +2,16 @@
 
 use crate::db::keys::fingerprint;
 use crate::db::rows::Row;
-use crate::lua::{mcp_request_handler, LuaRuntime, McpBridge};
-use crate::model::ModelHandle;
-use crate::ops::{spawn_model_response, ModelResponseConfig};
+use crate::lua::LuaRuntime;
 use crate::player::PlayerSession;
 use crate::ssh::screen::spawn_screen_refresh;
 use crate::ssh::session::SessionState;
-use crate::ssh::streaming::{push_updates_task, RowUpdate};
 use crate::state::SharedState;
 use anyhow::{Context, Result};
 use russh::server::{self, Handle, Msg, Session};
 use russh::{Channel, ChannelId, CryptoVec, Pty};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 /// Per-connection SSH handler
@@ -24,32 +21,21 @@ pub struct SshHandler {
     pub term_size: (u16, u16),
     /// Session state for buffer rendering
     pub session_state: Arc<Mutex<SessionState>>,
-    /// Sender for row updates from background tasks
-    pub update_tx: mpsc::Sender<RowUpdate>,
-    /// Receiver for row updates (taken by background task)
-    pub update_rx: Option<mpsc::Receiver<RowUpdate>>,
     pub session_handle: Option<Handle>,
     pub main_channel: Option<ChannelId>,
     pub lua_runtime: Option<Arc<Mutex<LuaRuntime>>>,
-    pub mcp_bridge: Option<Arc<McpBridge>>,
-    pub mcp_request_rx: Option<mpsc::Receiver<crate::lua::mcp_bridge::McpRequest>>,
 }
 
 impl SshHandler {
     pub fn new(state: Arc<SharedState>) -> Self {
-        let (update_tx, update_rx) = mpsc::channel(32);
         Self {
             state: state.clone(),
             player: None,
             term_size: (80, 24),
             session_state: Arc::new(Mutex::new(SessionState::new())),
-            update_tx,
-            update_rx: Some(update_rx),
             session_handle: None,
             main_channel: None,
             lua_runtime: None,
-            mcp_bridge: None,
-            mcp_request_rx: None,
         }
     }
 
@@ -126,32 +112,17 @@ impl SshHandler {
         // Create player session
         self.player = Some(PlayerSession::new(username.to_string()));
 
-        // Ensure agent has a corresponding Thing in world tree for inventory
-        if let Err(e) = self.state.db.ensure_agent_thing(username) {
-            tracing::warn!("Failed to create agent thing for '{}': {}", username, e);
-        }
-
         // Create Lua runtime (automatically loads user-specific script)
         let runtime = LuaRuntime::new_for_user(Some(username))?;
 
-        // Set shared state so sshwarma.call() has access to DB/MCP
+        // Set shared state so the tools table can reach the world
         runtime
             .tool_state()
             .set_shared_state(Some(self.state.clone()));
 
-        // Try to load user's UI entrypoint from database
-        // This uses the new virtual require system to load user DB scripts
-        if let Err(e) = runtime.try_load_db_entrypoint(&self.state.db, username) {
-            tracing::warn!("Failed to load DB entrypoint for '{}': {}", username, e);
-        }
-
         let runtime = Arc::new(Mutex::new(runtime));
-        self.lua_runtime = Some(runtime.clone());
+        self.lua_runtime = Some(runtime);
 
-        // Create MCP bridge
-        let (bridge, request_rx) = McpBridge::with_defaults();
-        self.mcp_bridge = Some(Arc::new(bridge));
-        self.mcp_request_rx = Some(request_rx);
         Ok(())
     }
 
@@ -186,7 +157,6 @@ impl SshHandler {
                 lua.tool_state()
                     .set_session_context(Some(crate::lua::SessionContext {
                         agent_id: agent.id,
-                        model: None,
                         room_id: room_id.clone(),
                     }));
             }
@@ -266,43 +236,10 @@ impl SshHandler {
                 lua.tool_state()
                     .set_session_context(Some(crate::lua::SessionContext {
                         agent_id: agent.id,
-                        model: None,
                         room_id: None,
                     }));
             }
         }
-
-        Ok(())
-    }
-
-    /// Spawn background task for model response with tool support
-    ///
-    /// This is a thin wrapper around `ops::spawn_model_response` that passes
-    /// the SSH session's update channel for streaming updates.
-    pub async fn spawn_model_response(
-        &self,
-        model: ModelHandle,
-        message: String,
-        username: String,
-        room_name: Option<String>,
-        placeholder_row_id: Option<String>,
-    ) -> Result<()> {
-        let config = ModelResponseConfig {
-            model,
-            message,
-            username,
-            room_name,
-            placeholder_row_id,
-        };
-
-        // Spawn via ops with SSH's update channel for streaming
-        let _handle = spawn_model_response(
-            self.state.clone(),
-            config,
-            self.lua_runtime.clone(),
-            Some(self.update_tx.clone()),
-        )
-        .await?;
 
         Ok(())
     }
@@ -408,26 +345,11 @@ impl server::Handler for SshHandler {
             }
         }
 
-        // Spawn background task for model streaming updates
-        if let Some(update_rx) = self.update_rx.take() {
-            let db = self.state.db.clone();
-            let lua_runtime = self.lua_runtime.clone();
-
-            tokio::spawn(async move {
-                push_updates_task(update_rx, db, lua_runtime).await;
-            });
-        }
-
         // Spawn screen refresh - Lua owns full terminal
         let Some(lua_rt) = self.lua_runtime.clone() else {
             tracing::error!("shell_request called without initialized lua runtime");
             return Ok(());
         };
-        let Some(mcp_br) = self.mcp_bridge.clone() else {
-            tracing::error!("shell_request called without initialized mcp bridge");
-            return Ok(());
-        };
-
         // Subscribe to hot reload events for this session
         let lua_reload_rx = self.state.lua_reload.subscribe();
         spawn_screen_refresh(
@@ -439,17 +361,6 @@ impl server::Handler for SshHandler {
             width,
             height,
         );
-
-        // Spawn MCP request handler
-        if let Some(request_rx) = self.mcp_request_rx.take() {
-            let mcp_bridge = mcp_br;
-            let mcp = self.state.mcp.clone();
-            let requests = mcp_bridge.requests();
-            let timeout = mcp_bridge.timeout();
-            tokio::spawn(async move {
-                mcp_request_handler(request_rx, mcp, requests, timeout).await;
-            });
-        }
 
         Ok(())
     }

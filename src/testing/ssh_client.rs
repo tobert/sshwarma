@@ -254,14 +254,9 @@ fn strip_ansi(bytes: &[u8]) -> String {
 /// Load a private key from a file path
 fn load_private_key(path: &str) -> Result<PrivateKey> {
     // Simple tilde expansion
-    let expanded = if path.starts_with("~/") {
-        if let Some(home) = dirs::home_dir() {
-            home.join(&path[2..])
-        } else {
-            Path::new(path).to_path_buf()
-        }
-    } else {
-        Path::new(path).to_path_buf()
+    let expanded = match (path.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => Path::new(path).to_path_buf(),
     };
 
     let key_str = std::fs::read_to_string(&expanded)
@@ -280,11 +275,11 @@ struct ClientHandler {
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
 
-    fn check_server_key(
+    async fn check_server_key(
         &mut self,
         _server_public_key: &russh::keys::PublicKey,
-    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
-        async { Ok(true) } // Accept all keys for local testing
+    ) -> Result<bool, Self::Error> {
+        Ok(true) // Accept all keys for local testing
     }
 
     fn data(

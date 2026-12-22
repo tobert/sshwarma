@@ -1,5 +1,5 @@
 [Unit]
-Description=sshwarma SSH MUD for humans and models
+Description=sshwarma, a small shared text world over SSH
 Documentation=https://github.com/tobert/sshwarma
 
 [Service]
@@ -11,7 +11,7 @@ TimeoutStopSec=30
 
 # Paths are now XDG-based:
 #   Data:   ~/.local/share/sshwarma/ (db, host_key)
-#   Config: ~/.config/sshwarma/ (models.toml, lua scripts)
+#   Config: ~/.config/sshwarma/ (lua scripts)
 # Override with: SSHWARMA_DB, SSHWARMA_HOST_KEY, SSHWARMA_MODELS_CONFIG
 Environment=RUST_LOG=sshwarma=info
 
