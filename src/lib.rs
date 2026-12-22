@@ -13,6 +13,7 @@ pub mod ssh;
 pub mod state;
 pub mod status;
 pub mod ui;
+pub mod village;
 pub mod world;
 
 #[cfg(feature = "testing")]
