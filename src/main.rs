@@ -146,10 +146,10 @@ async fn main() -> Result<()> {
         register_mcp_tool_registration(mcp_lua.lua(), tool_registry.clone())
             .context("failed to register MCP tool registration function")?;
 
-        // Run MCP init script if it exists (to register Lua tools)
-        if let Err(e) = mcp_lua.run_mcp_init_script() {
-            warn!("MCP init script failed: {}", e);
-        }
+        // Without this script clients would connect and find almost no tools, so do not start.
+        mcp_lua
+            .run_mcp_init_script()
+            .context("failed to register MCP tools")?;
 
         let mcp_state = Arc::new(McpServerState {
             world: world.clone(),

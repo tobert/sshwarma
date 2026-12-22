@@ -884,14 +884,12 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
                     if let Ok(counts) = shared.db.count_tool_calls(&buffer.id) {
                         let tools_table = lua.create_table()?;
                         let mut total = 0usize;
-                        let mut idx = 1;
 
-                        for (tool_name, count) in counts {
+                        for (idx, (tool_name, count)) in (1..).zip(counts) {
                             let entry = lua.create_table()?;
                             entry.set("name", tool_name)?;
                             entry.set("count", count)?;
                             tools_table.set(idx, entry)?;
-                            idx += 1;
                             total += count;
                         }
 
@@ -914,8 +912,7 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
 
             if let Some(shared) = state.shared_state() {
                 let world = tokio::task::block_in_place(|| shared.world.blocking_read());
-                let mut idx = 1;
-                for (name, room) in &world.rooms {
+                for (idx, (name, room)) in (1..).zip(world.rooms.iter()) {
                     let row = lua.create_table()?;
                     row.set("name", name.clone())?;
                     row.set("user_count", room.users.len())?;
@@ -924,7 +921,6 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
                         row.set("description", desc.clone())?;
                     }
                     list.set(idx, row)?;
-                    idx += 1;
                 }
             }
 

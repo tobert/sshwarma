@@ -1,5 +1,5 @@
 -- mcp/rows.lua - Query rows from a room as nested tree
-local tree = require('lib.tree')
+local tree = require('tree')
 
 local M = {}
 

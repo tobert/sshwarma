@@ -124,6 +124,9 @@ const STR_MODULE: &str = include_str!("../embedded/lib/str.lua");
 /// Embedded util.lua shared utilities
 const UTIL_MODULE: &str = include_str!("../embedded/lib/util.lua");
 
+/// Nests flat rows under their parents
+const TREE_MODULE: &str = include_str!("../embedded/lib/tree.lua");
+
 /// Page helper for commands - opens pages directly
 const PAGE_MODULE: &str = include_str!("../embedded/lib/page.lua");
 
@@ -208,6 +211,7 @@ impl EmbeddedModules {
         modules.insert("fun".to_string(), FUN_MODULE);
         modules.insert("str".to_string(), STR_MODULE);
         modules.insert("util".to_string(), UTIL_MODULE);
+        modules.insert("tree".to_string(), TREE_MODULE);
         modules.insert("page".to_string(), PAGE_MODULE);
 
         // Help documentation modules
@@ -450,6 +454,13 @@ impl LuaRuntime {
             .eval::<Table>()
             .map_err(|e| anyhow::anyhow!("failed to load util module: {}", e))?;
         loaded.set("util", util_chunk)?;
+
+        let tree_chunk = lua
+            .load(TREE_MODULE)
+            .set_name("embedded:lib/tree.lua")
+            .eval::<Table>()
+            .map_err(|e| anyhow::anyhow!("failed to load tree module: {}", e))?;
+        loaded.set("tree", tree_chunk)?;
 
         // Load new UI modules (require fun to be loaded first)
         let layout_chunk = lua
@@ -785,7 +796,7 @@ impl LuaRuntime {
     ///
     /// This ensures require('mcp.X') works even in Luau where the custom
     /// searcher might not be fully functional.
-    fn preload_mcp_modules(&self) -> Result<()> {
+    pub(crate) fn preload_mcp_modules(&self) -> Result<()> {
         let package: Table = self.lua.globals().get("package")?;
         let loaded: Table = package.get("loaded")?;
 
@@ -1718,6 +1729,48 @@ mod tests {
     use crate::world::World;
     use std::sync::Arc;
     use tokio::sync::RwLock;
+
+    /// Rows come back newest-window-first from the database, so a reply's parent may be missing.
+    /// Such a reply must still show up.
+    #[test]
+    fn test_tree_nests_replies_and_keeps_orphans() -> anyhow::Result<()> {
+        let runtime = LuaRuntime::new()?;
+        let out: String = runtime
+            .lua()
+            .load(
+                r#"
+                local tree = require('tree')
+                local rows = {
+                    { id = "a" },
+                    { id = "a1", parent_row_id = "a" },
+                    { id = "b" },
+                    { id = "a1x", parent_row_id = "a1" },
+                    { id = "a2", parent_row_id = "a" },
+                    { id = "lost", parent_row_id = "outside-the-window" },
+                }
+                local function show(nodes)
+                    local out = {}
+                    for _, n in ipairs(nodes) do
+                        local kids = n.children and ("(" .. show(n.children) .. ")") or ""
+                        table.insert(out, n.id .. kids)
+                    end
+                    return table.concat(out, " ")
+                end
+                local nested = show(tree.build(rows))
+                assert(rows[1].children == nil, "build must not change its input")
+                return nested
+                "#,
+            )
+            .eval()?;
+        assert_eq!(out, "a(a1(a1x) a2) b lost");
+        Ok(())
+    }
+
+    /// The MCP tools must all register; a missing module once left clients with no tools.
+    #[test]
+    fn test_embedded_mcp_modules_preload() -> anyhow::Result<()> {
+        LuaRuntime::new()?.preload_mcp_modules()
+    }
 
     /// Reusable test fixture with real components (mirrors tools.rs TestInstance)
     struct TestInstance {

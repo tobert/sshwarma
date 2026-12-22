@@ -57,7 +57,6 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Utilities
 uuid = { version = "1", features = ["v4", "v7"] }
-dashmap = "6"
 toml = "0.8"
 
 # Filesystem watching for hot reload
@@ -68,8 +67,6 @@ axum = "0.8"
 # HTTP client (for LLM timeouts — rig uses reqwest internally)
 reqwest = { version = "0.12", default-features = false }
 
-# Rich terminal input
-tui-input = { version = "0.11", default-features = false }
 # Terminal output formatting
 crossterm = "0.28"
 unicode-display-width = "0.3"

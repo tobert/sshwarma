@@ -213,6 +213,8 @@ impl McpSession {
         // Create a per-session Lua runtime
         let lua_runtime =
             LuaRuntime::new().context("Failed to create Lua runtime for MCP session")?;
+        // Tools are listed from the server's runtime but run in this one
+        lua_runtime.preload_mcp_modules()?;
 
         // Set up the shared state in the Lua tool state
         lua_runtime

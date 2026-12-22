@@ -198,7 +198,11 @@ impl LlmClient {
 
         // OpenAI client (optional - only if API key present)
         let openai = if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-            build_openai_client(&http, &key, std::env::var("OPENAI_BASE_URL").ok().as_deref())
+            build_openai_client(
+                &http,
+                &key,
+                std::env::var("OPENAI_BASE_URL").ok().as_deref(),
+            )
         } else {
             None
         };
@@ -238,7 +242,11 @@ impl LlmClient {
         let http = llm_http_client();
 
         let openai = if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-            build_openai_client(&http, &key, std::env::var("OPENAI_BASE_URL").ok().as_deref())
+            build_openai_client(
+                &http,
+                &key,
+                std::env::var("OPENAI_BASE_URL").ok().as_deref(),
+            )
         } else {
             None
         };

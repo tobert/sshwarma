@@ -7,18 +7,13 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 /// Status of a participant
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Status {
+    #[default]
     Idle,
     Thinking,
     RunningTool(String),
     Error(String),
-}
-
-impl Default for Status {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 impl Status {

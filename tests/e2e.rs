@@ -458,9 +458,9 @@ async fn start_sshwarma_mcp_server() -> Result<(String, tokio::task::JoinHandle<
         .expect("failed to register MCP tool registration");
 
     // Load Lua MCP tools from ~/.config/sshwarma/lua/mcp/init.lua
-    if let Err(e) = lua_runtime.run_mcp_init_script() {
-        eprintln!("Warning: Failed to load MCP init script: {}", e);
-    }
+    lua_runtime
+        .run_mcp_init_script()
+        .expect("failed to register MCP tools");
 
     let state = Arc::new(McpServerState {
         world,
@@ -528,14 +528,22 @@ async fn test_sshwarma_mcp_create_room() -> Result<()> {
             }),
         )
         .await?;
-    assert!(result.content.contains("Created room 'test-room'"));
+    assert!(
+        result.content.contains("Created room 'test-room'"),
+        "got: {}",
+        result.content
+    );
     assert!(!result.is_error);
 
     // List rooms should now show it
     let result = manager
         .call_tool("list_rooms", serde_json::json!({}))
         .await?;
-    assert!(result.content.contains("test-room"));
+    assert!(
+        result.content.contains("test-room"),
+        "got: {}",
+        result.content
+    );
 
     manager.remove("sshwarma");
     Ok(())
@@ -554,8 +562,12 @@ async fn test_sshwarma_mcp_list_models() -> Result<()> {
     let result = manager
         .call_tool("list_models", serde_json::json!({}))
         .await?;
-    assert!(result.content.contains("test"));
-    assert!(result.content.contains("Test Model"));
+    assert!(result.content.contains("test"), "got: {}", result.content);
+    assert!(
+        result.content.contains("Test Model"),
+        "got: {}",
+        result.content
+    );
     assert!(!result.is_error);
 
     manager.remove("sshwarma");
@@ -676,7 +688,11 @@ async fn test_sshwarma_mcp_set_vibe() -> Result<()> {
             }),
         )
         .await?;
-    assert!(result.content.contains("Set vibe"));
+    assert!(
+        result.content.contains("Set vibe"),
+        "got: {}",
+        result.content
+    );
     assert!(!result.is_error);
 
     // Get room context should show vibe
@@ -688,9 +704,13 @@ async fn test_sshwarma_mcp_set_vibe() -> Result<()> {
             }),
         )
         .await?;
-    assert!(result.content.contains("Chill lofi"));
+    assert!(
+        result.content.contains("Chill lofi"),
+        "got: {}",
+        result.content
+    );
     // Lua tool returns JSON with lowercase field name
-    assert!(result.content.contains("vibe"));
+    assert!(result.content.contains("vibe"), "got: {}", result.content);
 
     manager.remove("sshwarma");
     Ok(())
@@ -725,8 +745,8 @@ async fn test_sshwarma_mcp_exits() -> Result<()> {
             }),
         )
         .await?;
-    assert!(result.content.contains("north"));
-    assert!(result.content.contains("south"));
+    assert!(result.content.contains("north"), "got: {}", result.content);
+    assert!(result.content.contains("south"), "got: {}", result.content);
     assert!(!result.is_error);
 
     // Check lobby exits
@@ -738,8 +758,8 @@ async fn test_sshwarma_mcp_exits() -> Result<()> {
             }),
         )
         .await?;
-    assert!(result.content.contains("north"));
-    assert!(result.content.contains("studio"));
+    assert!(result.content.contains("north"), "got: {}", result.content);
+    assert!(result.content.contains("studio"), "got: {}", result.content);
 
     // Check studio exits (should have south back to lobby)
     let result = manager
@@ -750,8 +770,8 @@ async fn test_sshwarma_mcp_exits() -> Result<()> {
             }),
         )
         .await?;
-    assert!(result.content.contains("south"));
-    assert!(result.content.contains("lobby"));
+    assert!(result.content.contains("south"), "got: {}", result.content);
+    assert!(result.content.contains("lobby"), "got: {}", result.content);
 
     manager.remove("sshwarma");
     Ok(())
@@ -836,7 +856,11 @@ async fn test_sshwarma_mcp_inventory_equip_unequip() -> Result<()> {
             }),
         )
         .await?;
-    assert!(result.content.contains("Unequipped"));
+    assert!(
+        result.content.contains("Unequipped"),
+        "got: {}",
+        result.content
+    );
     assert!(!result.is_error);
 
     manager.remove("sshwarma");
@@ -882,8 +906,16 @@ async fn test_sshwarma_mcp_fork_copies_equipment() -> Result<()> {
     let result = manager
         .call_tool("inventory_list", serde_json::json!({"room": "original"}))
         .await?;
-    assert!(result.content.contains("sshwarma:look"));
-    assert!(result.content.contains("sshwarma:say"));
+    assert!(
+        result.content.contains("sshwarma:look"),
+        "got: {}",
+        result.content
+    );
+    assert!(
+        result.content.contains("sshwarma:say"),
+        "got: {}",
+        result.content
+    );
 
     // Fork the room
     let result = manager
@@ -895,7 +927,7 @@ async fn test_sshwarma_mcp_fork_copies_equipment() -> Result<()> {
             }),
         )
         .await?;
-    assert!(result.content.contains("Forked"));
+    assert!(result.content.contains("Forked"), "got: {}", result.content);
     assert!(!result.is_error);
 
     // Verify forked room has the equipment copied
@@ -950,8 +982,16 @@ async fn test_sshwarma_mcp_equip_wildcards() -> Result<()> {
         .call_tool("inventory_list", serde_json::json!({"room": "wildcards"}))
         .await?;
     // Should have multiple sshwarma tools
-    assert!(result.content.contains("sshwarma:look"));
-    assert!(result.content.contains("sshwarma:say"));
+    assert!(
+        result.content.contains("sshwarma:look"),
+        "got: {}",
+        result.content
+    );
+    assert!(
+        result.content.contains("sshwarma:say"),
+        "got: {}",
+        result.content
+    );
 
     // Unequip all with wildcard
     let result = manager
@@ -963,7 +1003,11 @@ async fn test_sshwarma_mcp_equip_wildcards() -> Result<()> {
             }),
         )
         .await?;
-    assert!(result.content.contains("Unequipped"));
+    assert!(
+        result.content.contains("Unequipped"),
+        "got: {}",
+        result.content
+    );
     assert!(!result.is_error);
 
     manager.remove("sshwarma");
