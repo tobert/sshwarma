@@ -17,8 +17,8 @@ local input = require 'ui.input'
 
 local M = {}
 
--- Current mode: "normal" or "insert"
-M.current = "normal"
+-- Current mode: "normal" or "insert". Sessions start in insert so a newcomer can just type.
+M.current = "insert"
 
 --- Get current page name for scroll operations
 local function current_page()
@@ -157,12 +157,18 @@ end
 -- ==========================================================================
 
 local insert_keys = {
-    -- History navigation (arrows)
+    -- Arrows scroll an open page, otherwise recall what you typed before
     up = function()
+        if not pages.is_chat() then
+            return normal_keys.up()
+        end
         input.history_prev()
         return { type = "redraw" }
     end,
     down = function()
+        if not pages.is_chat() then
+            return normal_keys.down()
+        end
         input.history_next()
         return { type = "redraw" }
     end,
@@ -185,17 +191,22 @@ local insert_keys = {
         return { type = "redraw" }
     end,
 
-    -- Exit insert mode
+    -- Close an open page first, then leave insert mode
     escape = function()
+        if not pages.is_chat() then
+            return normal_keys.escape()
+        end
         M.current = "normal"
         return { type = "redraw" }
     end,
 
-    -- Submit and exit
+    -- Submit and stay in insert, so a conversation is just typing
     enter = function()
         local text = input.submit()
-        M.current = "normal"
         if text and #text > 0 then
+            if not pages.is_chat() then
+                normal_keys.escape()
+            end
             return { type = "execute", text = text }
         end
         return { type = "redraw" }

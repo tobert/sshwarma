@@ -4,6 +4,7 @@
 --   on_tick(dirty_tags, tick, ctx)
 --   background(tick)
 
+local fun = require('fun')
 local bars = require 'ui.bars'
 local pages = require 'ui.pages'
 local scroll = require 'ui.scroll'
@@ -762,6 +763,42 @@ function M.fetch_state()
 end
 
 -- ==========================================================================
+-- Notifications
+-- ==========================================================================
+
+local NOTICE_LINES = 6
+local notices = {}
+
+--- Draw command replies and errors over the bottom of the content area until they expire
+function M.render_notices(ctx, height)
+    local new = tools and tools.clear_notifications and tools.clear_notifications() or {}
+    for _, notice in ipairs(new) do
+        table.insert(notices, notice)
+    end
+
+    local now = os.time() * 1000
+    notices = fun.iter(notices)
+        :filter(function(n) return n.created_at_ms + n.ttl_ms > now end)
+        :totable()
+
+    local lines = {}
+    for _, notice in ipairs(notices) do
+        local color = notice.level == "error" and M.colors.error or M.colors.system
+        for _, line in ipairs(M.wrap_text(notice.message, ctx.w - 2)) do
+            table.insert(lines, {text = line, color = color})
+        end
+    end
+
+    local count = math.min(#lines, NOTICE_LINES, height)
+    for i = 1, count do
+        local line = lines[#lines - count + i]
+        local text = " " .. line.text
+        local pad = string.rep(" ", math.max(0, ctx.w - M.display_width(text)))
+        ctx:print(0, height - count + i - 1, text .. pad, {fg = line.color, bg = M.colors.status})
+    end
+end
+
+-- ==========================================================================
 -- Main Render
 -- ==========================================================================
 
@@ -813,6 +850,8 @@ function on_tick(dirty_tags, tick, ctx)
                 M.render_page_content(content_ctx, page.name, page.content, content.height)
             end
         end
+
+        M.render_notices(content_ctx, content.height)
     end
 
     -- Report hardware cursor position for layered blink effect

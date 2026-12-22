@@ -1,0 +1,196 @@
+//! Real SSH clients against a real server: who can log in, and what a person can do in the terminal.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
+use russh::{client, server::Server as _};
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+
+use sshwarma::config::Config;
+use sshwarma::db::Database;
+use sshwarma::llm::LlmClient;
+use sshwarma::lua::LuaReloadSender;
+use sshwarma::mcp::McpManager;
+use sshwarma::model::ModelRegistry;
+use sshwarma::ssh::SshServer;
+use sshwarma::state::SharedState;
+use sshwarma::world::World;
+
+struct Client;
+
+impl client::Handler for Client {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, _key: &PublicKey) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+fn new_key() -> PrivateKey {
+    PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).expect("generate key")
+}
+
+async fn start_server() -> Result<(Arc<Database>, std::net::SocketAddr)> {
+    let db = Arc::new(Database::in_memory()?);
+    db.bootstrap_world()?;
+    let state = Arc::new(SharedState {
+        world: Arc::new(RwLock::new(World::new())),
+        db: db.clone(),
+        config: Config::default(),
+        llm: Arc::new(LlmClient::new()?),
+        models: Arc::new(ModelRegistry::new()),
+        mcp: Arc::new(McpManager::new()),
+        lua_reload: LuaReloadSender::new(),
+    });
+    let config = Arc::new(russh::server::Config {
+        keys: vec![new_key()],
+        auth_rejection_time: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move { SshServer { state }.run_on_socket(config, &listener).await });
+    Ok((db, addr))
+}
+
+/// A logged-in person at an 80x24 terminal
+struct Player {
+    channel: russh::Channel<client::Msg>,
+    _session: client::Handle<Client>,
+    seen: String,
+}
+
+impl Player {
+    async fn log_in(addr: std::net::SocketAddr, key: &PrivateKey) -> Result<Self> {
+        let mut session =
+            client::connect(Arc::new(client::Config::default()), addr, Client).await?;
+        let key = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None);
+        assert!(session.authenticate_publickey("x", key).await?.success());
+        let channel = session.channel_open_session().await?;
+        channel
+            .request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
+            .await?;
+        channel.request_shell(false).await?;
+        Ok(Self {
+            channel,
+            _session: session,
+            seen: String::new(),
+        })
+    }
+
+    /// Type a line, press enter, and wait for the screen to show `expected`
+    async fn enter(&mut self, line: &str, expected: &str) -> Result<()> {
+        self.seen.clear();
+        self.channel.data(format!("{line}\r").as_bytes()).await?;
+        self.sees(expected).await
+    }
+
+    async fn sees(&mut self, expected: &str) -> Result<()> {
+        let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !self.seen.contains(expected) {
+                match self.channel.wait().await {
+                    Some(russh::ChannelMsg::Data { data }) => self
+                        .seen
+                        .push_str(&without_ansi(&String::from_utf8_lossy(&data))),
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+            true
+        })
+        .await;
+        anyhow::ensure!(
+            matches!(found, Ok(true)),
+            "never saw {expected:?}; saw: {}",
+            self.seen
+        );
+        Ok(())
+    }
+}
+
+fn without_ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // CSI sequence: skip '[' and parameters, up to the final letter
+            chars.by_ref().find(|c| c.is_ascii_alphabetic());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+async fn can_log_in(addr: std::net::SocketAddr, user: &str, key: &PrivateKey) -> Result<bool> {
+    let mut session = client::connect(Arc::new(client::Config::default()), addr, Client).await?;
+    let key = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None);
+    Ok(session.authenticate_publickey(user, key).await?.success())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strangers_key_gets_nothing_and_changes_nothing() -> Result<()> {
+    let (db, addr) = start_server().await?;
+    let (amy, stranger) = (new_key(), new_key());
+    db.add_person("amy", &[amy.public_key().clone()])?;
+
+    assert!(!can_log_in(addr, "amy", &stranger).await?);
+    assert!(!can_log_in(addr, "newcomer", &stranger).await?);
+
+    assert!(can_log_in(addr, "amy", &amy).await?);
+    assert_eq!(db.list_keys_for_user("amy")?.len(), 1);
+    assert!(db.get_agent_by_name("newcomer")?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_added_or_removed_while_running_take_effect() -> Result<()> {
+    let (db, addr) = start_server().await?;
+    let (laptop, desktop) = (new_key(), new_key());
+    db.add_person("fern", &[laptop.public_key().clone()])?;
+    assert!(!can_log_in(addr, "fern", &desktop).await?);
+
+    db.add_keys("fern", &[desktop.public_key().clone()])?;
+    assert!(can_log_in(addr, "fern", &laptop).await?);
+    assert!(can_log_in(addr, "anything", &desktop).await?);
+
+    assert!(db.remove_key(
+        &laptop
+            .public_key()
+            .fingerprint(Default::default())
+            .to_string()
+    )?);
+    assert!(!can_log_in(addr, "fern", &laptop).await?);
+    assert!(can_log_in(addr, "fern", &desktop).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_people_talk_build_and_move() -> Result<()> {
+    let (db, addr) = start_server().await?;
+    let (fern_key, moss_key) = (new_key(), new_key());
+    db.add_person("fern", &[fern_key.public_key().clone()])?;
+    db.add_person("moss", &[moss_key.public_key().clone()])?;
+
+    let mut fern = Player::log_in(addr, &fern_key).await?;
+    fern.sees("Welcome, fern!").await?;
+    let mut moss = Player::log_in(addr, &moss_key).await?;
+    moss.sees("Welcome, moss!").await?;
+
+    fern.enter("anyone about?", "anyone about?").await?;
+    moss.enter("just me", "just me").await?;
+    moss.sees("anyone about?").await?;
+
+    fern.enter("/create attic", "attic").await?;
+    fern.enter("/vibe dusty light", "Vibe set: dusty light")
+        .await?;
+    assert_eq!(db.get_vibe("attic")?.as_deref(), Some("dusty light"));
+    fern.enter("/portal down lobby", "Created portal").await?;
+    fern.enter("/go down", "=== lobby ===").await?;
+    fern.enter("/go up", "dusty light").await?;
+    fern.enter("/nosuch", "Unknown command: /nosuch").await?;
+    fern.enter("/help", "Navigation:").await?;
+    Ok(())
+}

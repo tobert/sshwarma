@@ -7,6 +7,7 @@
 --- MIT License (see LICENSE)
 
 local pages = require("ui.pages")
+local scroll = require("ui.scroll")
 
 local M = {}
 
@@ -15,6 +16,7 @@ local M = {}
 --- @param content string Text content to display
 function M.show(title, content)
     pages.open(title, content)
+    scroll.to_top(title)
     -- tools is a global registered by Rust after module load
     local t = rawget(_G, "tools")
     if t and t.mark_dirty then

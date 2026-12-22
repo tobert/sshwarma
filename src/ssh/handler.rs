@@ -368,8 +368,10 @@ impl server::Handler for SshHandler {
         _modes: &[(Pty, u32)],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.term_size = (col_width as u16, row_height as u16);
-        // Screen refresh task will pick up new dimensions on next tick
+        // Clients without a real terminal report 0x0, which leaves nothing to draw on
+        if col_width > 0 && row_height > 0 {
+            self.term_size = (col_width as u16, row_height as u16);
+        }
         Ok(())
     }
 
