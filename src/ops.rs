@@ -39,7 +39,7 @@ pub async fn look(state: &SharedState, room_name: &str) -> Result<RoomSummary> {
     Ok(RoomSummary {
         name: room.name.clone(),
         description: room.description.clone(),
-        users: room.users.clone(),
+        users: room.users(),
         vibe,
         exits,
     })
@@ -52,7 +52,7 @@ pub async fn who(state: &SharedState, room_name: &str) -> Result<Vec<String>> {
         .get_room(room_name)
         .ok_or_else(|| anyhow!("Room '{}' not found", room_name))?;
 
-    Ok(room.users.clone())
+    Ok(room.users())
 }
 
 /// List all rooms
@@ -137,6 +137,10 @@ pub async fn say(state: &SharedState, room_name: &str, sender: &str, message: &s
 
 // Navigation operations
 
+fn no_such_room(name: &str) -> anyhow::Error {
+    anyhow!("No room named '{name}'. Use /create {name} to make one.")
+}
+
 /// Join a room
 pub async fn join(
     state: &SharedState,
@@ -144,45 +148,50 @@ pub async fn join(
     current_room: Option<&str>,
     target_room: &str,
 ) -> Result<RoomSummary> {
+    if state.world.read().await.get_room(target_room).is_none() {
+        return Err(no_such_room(target_room));
+    }
     // Ensure room buffer exists in database (outside lock)
     let buffer = state.db.get_or_create_room_buffer(target_room)?;
 
-    // Single write lock: leave old room, check target exists, join target.
-    // This avoids a TOCTOU race between read-check and write-modify.
+    // One write lock, and nobody leaves until the target is known to exist
     {
         let mut world = state.world.write().await;
-
-        // Leave current room if in one
-        if let Some(current) = current_room {
-            if let Some(room) = world.get_room_mut(current) {
-                room.remove_user(username);
-            }
-        }
-
-        // Check target exists AND join atomically
-        let room = world.get_room_mut(target_room).ok_or_else(|| {
-            anyhow!(
-                "No room named '{}'. Use /create {} to make one.",
-                target_room,
-                target_room
-            )
-        })?;
+        let room = world
+            .get_room_mut(target_room)
+            .ok_or_else(|| no_such_room(target_room))?;
         room.add_user(username.to_string());
         if room.buffer_id.is_none() {
             room.set_buffer_id(buffer.id.clone());
+        }
+        if let Some(room) = current_room.and_then(|name| world.get_room_mut(name)) {
+            room.remove_user(username);
         }
     }
 
     look(state, target_room).await
 }
 
-/// Leave room (return to lobby)
-pub async fn leave(state: &SharedState, username: &str, room_name: &str) -> Result<()> {
+/// Everyone starts here
+pub const LOBBY: &str = "lobby";
+
+/// Put a new session in the lobby
+pub async fn arrive(state: &SharedState, username: &str) -> Result<RoomSummary> {
+    {
+        let mut world = state.world.write().await;
+        if world.get_room(LOBBY).is_none() {
+            world.create_room(LOBBY.to_string());
+        }
+    }
+    join(state, username, None, LOBBY).await
+}
+
+/// Take a session out of the world, because it ended
+pub async fn depart(state: &SharedState, username: &str, room_name: &str) {
     let mut world = state.world.write().await;
     if let Some(room) = world.get_room_mut(room_name) {
         room.remove_user(username);
     }
-    Ok(())
 }
 
 /// Create a new room

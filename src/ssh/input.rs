@@ -41,7 +41,7 @@ impl SshHandler {
         _session: &mut Session,
         message: &str,
     ) -> Result<()> {
-        let Some(ref player) = self.player else {
+        let Some(ref username) = self.username else {
             self.push_error("Not authenticated").await;
             return Ok(());
         };
@@ -55,7 +55,7 @@ impl SshHandler {
         let buffer = self.state.db.get_or_create_room_buffer(&room_name)?;
 
         // Get agent
-        let agent = self.state.db.get_or_create_human_agent(&player.username)?;
+        let agent = self.state.db.get_or_create_human_agent(username)?;
 
         // Add message row
         let mut row = Row::message(&buffer.id, &agent.id, message, false);
@@ -79,37 +79,8 @@ impl SshHandler {
             return Ok(());
         };
 
-        // Get session info for context
-        let username = self.player.as_ref().map(|p| p.username.clone());
-        let room_name = self.current_room().await;
-        let room_id = if let Some(ref name) = room_name {
-            self.state
-                .db
-                .get_room_by_name(name)
-                .ok()
-                .flatten()
-                .map(|r| r.id)
-        } else {
-            None
-        };
-
         let lua = lua_runtime.lock().await;
 
-        // Set session context so commands can access tools.session()
-        if let Some(ref user) = username {
-            let agent = self
-                .state
-                .db
-                .get_agent_by_name(user)?
-                .ok_or_else(|| anyhow::anyhow!("agent not found: {}", user))?;
-            lua.tool_state()
-                .set_session_context(Some(crate::lua::SessionContext {
-                    agent_id: agent.id,
-                    room_id: room_id.clone(),
-                }));
-        }
-
-        tracing::info!("dispatch_command: calling lua.call_dispatch_command");
         match lua.call_dispatch_command(name, args) {
             Ok(Some(cmd_result)) => {
                 tracing::debug!(

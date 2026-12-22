@@ -13,7 +13,8 @@ pub struct Room {
     pub name: String,
     pub description: Option<String>,
     pub created_at: DateTime<Utc>,
-    pub users: Vec<String>,
+    /// One entry per open session, so a name stays until its last session leaves
+    sessions: Vec<String>,
     /// Buffer ID for the room's main chat buffer (from database)
     /// None if the room buffer hasn't been created yet
     pub buffer_id: Option<String>,
@@ -52,7 +53,7 @@ impl Room {
             name,
             description: None,
             created_at: Utc::now(),
-            users: Vec::new(),
+            sessions: Vec::new(),
             buffer_id: None,
             context: RoomContext::default(),
         }
@@ -65,28 +66,33 @@ impl Room {
             name,
             description: None,
             created_at: Utc::now(),
-            users: Vec::new(),
+            sessions: Vec::new(),
             buffer_id: Some(buffer_id),
             context: RoomContext::default(),
         }
     }
 
-    pub fn user_count(&self) -> usize {
-        self.users.len()
-    }
-
-    /// Add user to in-memory list
-    /// Note: Caller should add presence.join row to the buffer
-    pub fn add_user(&mut self, username: String) {
-        if !self.users.contains(&username) {
-            self.users.push(username);
+    /// Everyone here, in the order they arrived
+    pub fn users(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for name in &self.sessions {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
         }
+        names
     }
 
-    /// Remove user from in-memory list
-    /// Note: Caller should add presence.leave row to the buffer
+    /// Record that one of this person's sessions came in
+    pub fn add_user(&mut self, username: String) {
+        self.sessions.push(username);
+    }
+
+    /// Record that one of this person's sessions left
     pub fn remove_user(&mut self, username: &str) {
-        self.users.retain(|u| u != username);
+        if let Some(at) = self.sessions.iter().position(|name| name == username) {
+            self.sessions.remove(at);
+        }
     }
 
     /// Get the buffer ID, panicking if not set
@@ -153,7 +159,7 @@ impl World {
             .values()
             .map(|r| RoomSummary {
                 name: r.name.clone(),
-                user_count: r.users.len(),
+                user_count: r.users().len(),
             })
             .collect()
     }

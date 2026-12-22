@@ -81,17 +81,11 @@ end
 --------------------------------------------------------------------------------
 
 function M.leave(args)
-    local result = tools.leave()
-
+    local result = tools.join("lobby")
     if result.success then
-        return { text = "You are now in the lobby.", mode = "notification" }
-    else
-        local err = result.error or "unknown error"
-        if err:find("not in a room") then
-            return { text = "You're already in the lobby.", mode = "notification" }
-        end
-        return { text = string.format("Error: %s", err), mode = "notification" }
+        return { text = "You are back in the lobby.", mode = "notification" }
     end
+    return { text = string.format("Error: %s", result.error or "unknown error"), mode = "notification" }
 end
 
 --------------------------------------------------------------------------------

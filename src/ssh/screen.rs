@@ -4,35 +4,23 @@
 //! Lua owns the entire screen layout - chat, status, input, everything.
 
 use crate::lua::{LuaReloadReceiver, LuaRuntime, NotificationLevel};
-use crate::state::SharedState;
 use crate::ui::RenderBuffer;
 use russh::server::Handle;
 use russh::ChannelId;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{watch, Mutex as TokioMutex};
 
 /// Spawn the screen refresh task
 pub fn spawn_screen_refresh(
     handle: Handle,
     channel: ChannelId,
     lua_runtime: Arc<TokioMutex<LuaRuntime>>,
-    state: Arc<SharedState>,
     lua_reload_rx: LuaReloadReceiver,
-    term_width: u16,
-    term_height: u16,
+    term_size: watch::Receiver<(u16, u16)>,
 ) {
     tokio::spawn(async move {
-        screen_refresh_task(
-            handle,
-            channel,
-            lua_runtime,
-            state,
-            lua_reload_rx,
-            term_width,
-            term_height,
-        )
-        .await;
+        screen_refresh_task(handle, channel, lua_runtime, lua_reload_rx, term_size).await;
     });
 }
 
@@ -44,11 +32,11 @@ async fn screen_refresh_task(
     handle: Handle,
     channel: ChannelId,
     lua_runtime: Arc<TokioMutex<LuaRuntime>>,
-    _state: Arc<SharedState>,
     mut lua_reload_rx: LuaReloadReceiver,
-    term_width: u16,
-    term_height: u16,
+    mut term_size: watch::Receiver<(u16, u16)>,
 ) {
+    let (mut term_width, mut term_height) = *term_size.borrow_and_update();
+
     // Get the dirty state for event-driven updates
     let dirty = {
         let lua = lua_runtime.lock().await;
@@ -56,21 +44,18 @@ async fn screen_refresh_task(
     };
 
     // Double-buffered rendering for efficient diffing
-    let current_buffer = Arc::new(Mutex::new(RenderBuffer::new(term_width, term_height)));
+    let mut current_buffer = Arc::new(Mutex::new(RenderBuffer::new(term_width, term_height)));
     let mut last_buffer = RenderBuffer::new(term_width, term_height);
     let mut tick: u64 = 0;
     let mut background_tick: u64 = 0;
 
     // Mark all regions dirty for initial render
     dirty.mark_many(["status", "chat", "input"]);
-    tracing::info!("screen_refresh_task: marked initial dirty tags");
 
     // Do initial render immediately (don't wait for notify - it was already sent)
     let dirty_tags = dirty.take();
-    tracing::info!("screen_refresh_task: initial dirty_tags = {:?}", dirty_tags);
-    if !dirty_tags.is_empty() {
-        tracing::info!("screen_refresh_task: doing initial render");
-        if !render_screen_with_tags(
+    if !dirty_tags.is_empty()
+        && !render_screen_with_tags(
             &handle,
             channel,
             &lua_runtime,
@@ -82,9 +67,8 @@ async fn screen_refresh_task(
             term_height,
         )
         .await
-        {
-            return; // Connection closed
-        }
+    {
+        return; // Connection closed
     }
 
     loop {
@@ -95,6 +79,7 @@ async fn screen_refresh_task(
         enum Event {
             Dirty,
             Reload(String),
+            Resize,
             Background,
         }
 
@@ -105,6 +90,12 @@ async fn screen_refresh_task(
                     Some(e) => Event::Reload(e.module_name().to_string()),
                     None => continue, // Sender dropped, keep running
                 }
+            }
+            changed = term_size.changed() => {
+                if changed.is_err() {
+                    break; // The handler is gone, and so is the connection
+                }
+                Event::Resize
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => Event::Background,
         };
@@ -128,6 +119,16 @@ async fn screen_refresh_task(
                     dirty.mark_many(["status", "chat", "input"]);
                     tracing::debug!("invalidated lua module: {}", module_name);
                 }
+            }
+            Event::Resize => {
+                // Rows on screen are now in the wrong places, so start from a blank one
+                (term_width, term_height) = *term_size.borrow_and_update();
+                current_buffer = Arc::new(Mutex::new(RenderBuffer::new(term_width, term_height)));
+                last_buffer = RenderBuffer::new(term_width, term_height);
+                if handle.data(channel, "\x1b[2J").await.is_err() {
+                    break;
+                }
+                dirty.mark_many(["status", "chat", "input"]);
             }
             Event::Background => {
                 // 500ms background tick

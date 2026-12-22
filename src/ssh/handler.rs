@@ -1,42 +1,34 @@
 //! SSH connection handler
 
 use crate::db::keys::fingerprint;
-use crate::db::rows::Row;
 use crate::lua::LuaRuntime;
-use crate::player::PlayerSession;
 use crate::ssh::screen::spawn_screen_refresh;
-use crate::ssh::session::SessionState;
 use crate::state::SharedState;
+use crate::{lua::SessionContext, ops};
 use anyhow::{Context, Result};
-use russh::server::{
-    self, ChannelOpenHandle, Handle, Msg, PublicKeyOffer, Session, VerifiedPublicKey,
-};
+use russh::server::{self, ChannelOpenHandle, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, Pty};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tracing::{info, warn};
 
 /// Per-connection SSH handler
 pub struct SshHandler {
     pub state: Arc<SharedState>,
-    pub player: Option<PlayerSession>,
-    pub term_size: (u16, u16),
-    /// Session state for buffer rendering
-    pub session_state: Arc<Mutex<SessionState>>,
-    pub session_handle: Option<Handle>,
-    pub main_channel: Option<ChannelId>,
+    /// Whose key logged in
+    pub username: Option<String>,
+    /// Columns and rows. The screen task watches for changes.
+    term_size: watch::Sender<(u16, u16)>,
+    /// Also holds where this session is, in its session context
     pub lua_runtime: Option<Arc<Mutex<LuaRuntime>>>,
 }
 
 impl SshHandler {
     pub fn new(state: Arc<SharedState>) -> Self {
         Self {
-            state: state.clone(),
-            player: None,
-            term_size: (80, 24),
-            session_state: Arc::new(Mutex::new(SessionState::new())),
-            session_handle: None,
-            main_channel: None,
+            state,
+            username: None,
+            term_size: watch::Sender::new((80, 24)),
             lua_runtime: None,
         }
     }
@@ -57,27 +49,11 @@ impl SshHandler {
         Some(f(&lua))
     }
 
-    /// Get the current room name from Lua session context.
-    ///
-    /// Looks up room name from room_id via database.
-    /// Falls back to player.current_room for backward compatibility.
+    /// The name of the room this session is in
     pub async fn current_room(&self) -> Option<String> {
-        // Try Lua session context first - look up room name from room_id
-        if let Some(room_id) = self
-            .with_lua(|lua| {
-                lua.tool_state()
-                    .session_context()
-                    .and_then(|ctx| ctx.room_id.clone())
-            })
+        self.with_lua(|lua| lua.tool_state().current_room_name())
             .await
             .flatten()
-        {
-            if let Ok(Some(room)) = self.state.db.get_room(&room_id) {
-                return Some(room.name);
-            }
-        }
-        // Fall back to player state
-        self.player.as_ref().and_then(|p| p.current_room.clone())
     }
 
     /// Mark a UI region as dirty for redraw.
@@ -111,8 +87,7 @@ impl SshHandler {
 
     /// Initialize session after authentication
     pub async fn init_session(&mut self, username: &str) -> Result<()> {
-        // Create player session
-        self.player = Some(PlayerSession::new(username.to_string()));
+        self.username = Some(username.to_string());
 
         // Create Lua runtime (automatically loads user-specific script)
         let runtime = LuaRuntime::new_for_user(Some(username))?;
@@ -128,128 +103,73 @@ impl SshHandler {
         Ok(())
     }
 
-    /// Join a room
-    pub async fn join_room(&mut self, room_name: &str) -> Result<()> {
-        // Get/create room buffer
-        let buffer = self.state.db.get_or_create_room_buffer(room_name)?;
+    /// Put this session in the lobby and say hello
+    async fn arrive(&self) -> Result<()> {
+        let username = self.username.as_deref().context("not logged in")?;
+        let agent = self
+            .state
+            .db
+            .get_agent_by_name(username)?
+            .with_context(|| format!("agent not found: {username}"))?;
+        let room = ops::arrive(&self.state, username).await?;
+        let room_id = self.state.db.get_room_by_name(&room.name)?.map(|r| r.id);
 
-        // Get room ID from database
-        let room_id = self.state.db.get_room_by_name(room_name)?.map(|r| r.id);
-
-        // Update session state
-        {
-            let mut sess = self.session_state.lock().await;
-            sess.set_buffer(Some(buffer.id.clone()));
-        }
-
-        // Update player
-        if let Some(ref mut player) = self.player {
-            player.current_room = Some(room_name.to_string());
-        }
-
-        // Update Lua session context so status tool knows the room
-        if let Some(ref lua_runtime) = self.lua_runtime {
-            let lua = lua_runtime.lock().await;
-            if let Some(ref player) = self.player {
-                let agent = self
-                    .state
-                    .db
-                    .get_agent_by_name(&player.username)?
-                    .ok_or_else(|| anyhow::anyhow!("agent not found: {}", player.username))?;
-                lua.tool_state()
-                    .set_session_context(Some(crate::lua::SessionContext {
-                        agent_id: agent.id,
-                        room_id: room_id.clone(),
-                    }));
-            }
-        }
-
-        // Add join presence row
-        if let Some(ref player) = self.player {
-            let mut row = Row::new(&buffer.id, "presence.join");
-            row.content = Some(player.username.clone());
-            self.state.db.append_row(&mut row)?;
-        }
-
-        // Update in-memory world
-        {
-            let mut world = self.state.world.write().await;
-            if world.get_room(room_name).is_none() {
-                world.create_room_with_buffer(room_name.to_string(), buffer.id.clone());
-            }
-            if let Some(room) = world.get_room_mut(room_name) {
-                if let Some(ref player) = self.player {
-                    room.add_user(player.username.clone());
-                }
-                if room.buffer_id.is_none() {
-                    room.set_buffer_id(buffer.id);
-                }
-            }
-        }
-
+        self.with_lua(|lua| {
+            let state = lua.tool_state();
+            state.set_session_context(Some(SessionContext {
+                agent_id: agent.id,
+                room_id,
+            }));
+            state.push_notification(format!("Welcome, {username}!"), 5000);
+        })
+        .await;
         Ok(())
     }
 
-    /// Leave current room
-    pub async fn leave_room(&mut self) -> Result<()> {
-        let Some(ref player) = self.player else {
-            return Ok(());
-        };
-
-        let Some(ref room_name) = player.current_room.clone() else {
-            return Ok(());
-        };
-
-        // Add leave presence row
-        if let Ok(buffer) = self.state.db.get_or_create_room_buffer(room_name) {
-            let mut row = Row::new(&buffer.id, "presence.leave");
-            row.content = Some(player.username.clone());
-            let _ = self.state.db.append_row(&mut row);
+    /// Record the terminal's size
+    fn resize(&self, columns: u32, rows: u32) {
+        // Clients without a real terminal report 0x0, which leaves nothing to draw on
+        if columns > 0 && rows > 0 {
+            let clamp = |n: u32| n.min(MAX_TERMINAL_SIDE) as u16;
+            self.term_size.send_replace((clamp(columns), clamp(rows)));
         }
+    }
+}
 
-        // Update in-memory world
-        {
-            let mut world = self.state.world.write().await;
-            if let Some(room) = world.get_room_mut(room_name) {
-                room.remove_user(&player.username);
-            }
-        }
+/// The client chooses its size and we allocate every cell, so keep it sane
+const MAX_TERMINAL_SIDE: u32 = 1000;
 
-        // Clear session buffer
-        {
-            let mut sess = self.session_state.lock().await;
-            sess.set_buffer(None);
-        }
+/// Show the cursor and leave the alternate screen, so the terminal is as we found it
+const RESTORE_TERMINAL: &str = "\x1b[?25h\x1b[?1049l";
 
-        // Update player
-        if let Some(ref mut player) = self.player {
-            player.current_room = None;
-        }
-
-        // Update Lua session context
-        if let Some(ref lua_runtime) = self.lua_runtime {
-            let lua = lua_runtime.lock().await;
-            if let Some(ref player) = self.player {
-                let agent = self
-                    .state
-                    .db
-                    .get_agent_by_name(&player.username)?
-                    .ok_or_else(|| anyhow::anyhow!("agent not found: {}", player.username))?;
-                lua.tool_state()
-                    .set_session_context(Some(crate::lua::SessionContext {
-                        agent_id: agent.id,
-                        room_id: None,
-                    }));
-            }
-        }
-
-        Ok(())
+impl SshHandler {
+    /// End the session from our side. russh does not call `channel_close` for this.
+    fn hang_up(&mut self, channel: ChannelId, session: &mut Session) {
+        let _ = session.data(channel, RESTORE_TERMINAL);
+        let _ = session.close(channel);
+        self.depart();
     }
 
-    /// Get current room buffer ID
-    pub async fn current_buffer_id(&self) -> Option<String> {
-        let sess = self.session_state.lock().await;
-        sess.buffer_id.clone()
+    /// This session is over, so take it out of its room. Safe to call twice.
+    fn depart(&mut self) {
+        let (Some(username), Some(lua_runtime)) = (self.username.take(), self.lua_runtime.take())
+        else {
+            return;
+        };
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let room = lua_runtime.lock().await.tool_state().current_room_name();
+            if let Some(room) = room {
+                ops::depart(&state, &username, &room).await;
+            }
+            info!(%username, "disconnected");
+        });
+    }
+}
+
+impl Drop for SshHandler {
+    fn drop(&mut self) {
+        self.depart();
     }
 }
 
@@ -309,10 +229,7 @@ impl server::Handler for SshHandler {
         _modes: &[(Pty, u32)],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // Clients without a real terminal report 0x0, which leaves nothing to draw on
-        if col_width > 0 && row_height > 0 {
-            self.term_size = (col_width as u16, row_height as u16);
-        }
+        self.resize(col_width, row_height);
         Ok(())
     }
 
@@ -321,12 +238,6 @@ impl server::Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let (width, height) = self.term_size;
-
-        // Store handles
-        self.session_handle = Some(session.handle());
-        self.main_channel = Some(channel);
-
         // Enter alternate screen buffer, clear it, and hide cursor
         // \x1b[?1049h = enter alternate screen buffer
         // \x1b[2J = clear entire screen
@@ -335,19 +246,7 @@ impl server::Handler for SshHandler {
         let init_seq = "\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l";
         let _ = session.data(channel, init_seq);
 
-        // Auto-join user to lobby and send welcome notification
-        if let Err(e) = self.join_room("lobby").await {
-            tracing::warn!("failed to join lobby: {}", e);
-        }
-
-        if let Some(ref player) = self.player {
-            if let Some(ref lua_runtime) = self.lua_runtime {
-                let lua = lua_runtime.lock().await;
-                // Welcome as notification
-                lua.tool_state()
-                    .push_notification(format!("Welcome, {}!", player.username), 5000);
-            }
-        }
+        self.arrive().await?;
 
         // Spawn screen refresh - Lua owns full terminal
         let Some(lua_rt) = self.lua_runtime.clone() else {
@@ -360,10 +259,8 @@ impl server::Handler for SshHandler {
             session.handle(),
             channel,
             lua_rt,
-            self.state.clone(),
             lua_reload_rx,
-            width,
-            height,
+            self.term_size.subscribe(),
         );
 
         Ok(())
@@ -420,8 +317,16 @@ impl server::Handler for SshHandler {
         _pix_height: u32,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.term_size = (col_width as u16, row_height as u16);
-        // Screen refresh task will pick up new dimensions on next tick
+        self.resize(col_width, row_height);
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        _channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.depart();
         Ok(())
     }
 
@@ -430,10 +335,7 @@ impl server::Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // Exit alternate screen buffer and show cursor before disconnect
-        // This restores the terminal to normal state
-        let cleanup_seq = "\x1b[?25h\x1b[?1049l";
-        let _ = session.data(channel, cleanup_seq);
+        let _ = session.data(channel, RESTORE_TERMINAL);
         Ok(())
     }
 }
@@ -457,7 +359,7 @@ impl SshHandler {
 
             InputAction::Execute(line) => {
                 if line.trim() == "/quit" {
-                    let _ = session.close(channel);
+                    self.hang_up(channel, session);
                     return;
                 }
 
@@ -480,7 +382,7 @@ impl SshHandler {
             }
 
             InputAction::Quit => {
-                let _ = session.close(channel);
+                self.hang_up(channel, session);
             }
 
             InputAction::Escape | InputAction::PageUp | InputAction::PageDown => {

@@ -130,7 +130,7 @@ Everything our Lua can ask of Rust is in `tools.*`, defined in `src/lua/tools.rs
 | Category | Functions |
 |----------|-----------|
 | State | `look`, `who`, `status`, `exits`, `vibe`, `session`, `rooms`, `current_user`, `history` |
-| World | `join`, `leave`, `go`, `create`, `dig`, `set_vibe` |
+| World | `join`, `go`, `create`, `dig`, `set_vibe` |
 | Input | `input`, `set_input`, `set_cursor_pos` |
 | Display | `mark_dirty`, `display_width`, `notify`, `clear_notifications` |
 | Logging | `log_info`, `log_warn`, `log_error`, `log_debug` |

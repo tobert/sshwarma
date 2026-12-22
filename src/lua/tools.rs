@@ -315,7 +315,7 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
 
                     // Users array
                     let users_table = lua.create_table()?;
-                    for (i, user) in room.users.iter().enumerate() {
+                    for (i, user) in room.users().iter().enumerate() {
                         users_table.set(i + 1, user.clone())?;
                     }
                     result.set("users", users_table)?;
@@ -367,12 +367,8 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
 
             let participants = lua.create_table()?;
             let world = tokio::task::block_in_place(|| shared.world.blocking_read());
-            for user in world
-                .get_room(&name)
-                .map(|r| r.users.as_slice())
-                .unwrap_or(&[])
-            {
-                let status = state.get_status(user);
+            for user in world.get_room(&name).map(|r| r.users()).unwrap_or_default() {
+                let status = state.get_status(&user);
                 let entry = lua.create_table()?;
                 entry.set("name", user.as_str())?;
                 entry.set("status", status.text())?;
@@ -400,11 +396,11 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
                 if let Some(ref room) = room_name {
                     let world = tokio::task::block_in_place(|| shared.world.blocking_read());
                     if let Some(room_data) = world.get_room(room) {
-                        for user in &room_data.users {
+                        for user in room_data.users() {
                             let entry = lua.create_table()?;
                             entry.set("name", user.clone())?;
                             entry.set("is_model", false)?;
-                            let status = state.get_status(user);
+                            let status = state.get_status(&user);
                             entry.set("status", status.text())?;
                             entry.set("glyph", status.glyph())?;
                             list.set(idx, entry)?;
@@ -588,7 +584,7 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
                 for (idx, (name, room)) in (1..).zip(world.rooms.iter()) {
                     let row = lua.create_table()?;
                     row.set("name", name.clone())?;
-                    row.set("user_count", room.users.len())?;
+                    row.set("user_count", room.users().len())?;
                     if let Some(ref desc) = room.description {
                         row.set("description", desc.clone())?;
                     }
@@ -866,83 +862,6 @@ pub fn register_tools(lua: &Lua, state: LuaToolState) -> LuaResult<()> {
         )?
     };
     tools.set("create", create_fn)?;
-
-    // tools.leave() -> {success, error}
-    let leave_fn = {
-        let state = state.clone();
-        lua.create_function(move |lua, ()| {
-            let result = lua.create_table()?;
-
-            let shared = match state.shared_state() {
-                Some(s) => s,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "no shared state")?;
-                    return Ok(result);
-                }
-            };
-
-            let session = match state.session_context() {
-                Some(s) => s,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "no session context")?;
-                    return Ok(result);
-                }
-            };
-
-            // Look up agent name from agent_id
-            let agent_name = match shared.db.get_agent(&session.agent_id).ok().flatten() {
-                Some(a) => a.name,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "agent not found")?;
-                    return Ok(result);
-                }
-            };
-
-            // Look up room name from room_id
-            let room_name = match session
-                .room_id
-                .as_ref()
-                .and_then(|id| shared.db.get_room(id).ok().flatten())
-                .map(|r| r.name)
-            {
-                Some(r) => r,
-                None => {
-                    result.set("success", false)?;
-                    result.set("error", "not in a room")?;
-                    return Ok(result);
-                }
-            };
-
-            // Use ops::leave
-            match tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(crate::ops::leave(
-                    &shared,
-                    &agent_name,
-                    &room_name,
-                ))
-            }) {
-                Ok(()) => {
-                    // Clear room from session context
-                    state.set_session_context(Some(crate::lua::SessionContext {
-                        agent_id: session.agent_id.clone(),
-                        room_id: None,
-                    }));
-
-                    result.set("success", true)?;
-                }
-                Err(e) => {
-                    result.set("success", false)?;
-                    result.set("error", e.to_string())?;
-                }
-            }
-
-            Ok(result)
-        })?
-    };
-    tools.set("leave", leave_fn)?;
 
     // tools.go(direction) -> {success, room, error}
     let go_fn = {
