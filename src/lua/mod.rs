@@ -87,9 +87,6 @@ const SCROLL_MODULE: &str = include_str!("../embedded/ui/scroll.lua");
 /// Embedded mode module for vim-style modes
 const MODE_MODULE: &str = include_str!("../embedded/ui/mode.lua");
 
-/// Embedded bootstrap script for custom require system
-const BOOTSTRAP_SCRIPT: &str = include_str!("../embedded/init.lua");
-
 /// Embedded inspect.lua library
 const INSPECT_MODULE: &str = include_str!("../embedded/lib/inspect.lua");
 
@@ -132,7 +129,6 @@ const COMMANDS_ROOM_MODULE: &str = include_str!("../embedded/commands/room.lua")
 /// Embedded history commands
 const COMMANDS_HISTORY_MODULE: &str = include_str!("../embedded/commands/history.lua");
 
-// MCP tool modules (for Claude Code integration)
 /// Registry of embedded Lua modules
 ///
 /// Provides module lookup for the custom require system.
@@ -178,9 +174,6 @@ impl EmbeddedModules {
         modules.insert("commands.nav".to_string(), COMMANDS_NAV_MODULE);
         modules.insert("commands.room".to_string(), COMMANDS_ROOM_MODULE);
         modules.insert("commands.history".to_string(), COMMANDS_HISTORY_MODULE);
-
-        // MCP tool modules (for Claude Code integration)
-        // Override by placing files in ~/.config/sshwarma/lua/mcp/
 
         Self { modules }
     }
@@ -250,16 +243,45 @@ fn register_embedded_modules(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Run the bootstrap script to set up custom require system
+/// Install our `require`, which hands each module out once.
 ///
-/// This installs a custom searcher in package.searchers that:
-/// 1. Checks user config directory (~/.config/sshwarma/lua/)
-/// 2. Checks embedded modules
-/// 3. Falls through to standard package.path
-fn run_bootstrap(lua: &Lua) -> mlua::Result<()> {
-    lua.load(BOOTSTRAP_SCRIPT)
-        .set_name("embedded:init.lua")
-        .exec()
+/// `ui.input` is `ui/input.lua` or `ui/input/init.lua` in the operator's Lua directory if
+/// there is one, and otherwise the embedded module. A file with an error in it is an error,
+/// not a reason to use the embedded one.
+///
+/// Returns the table of loaded modules. Clearing an entry makes the next `require` reload it.
+fn install_require(lua: &Lua, operator_dir: PathBuf) -> mlua::Result<Table> {
+    let loaded = lua.create_table()?;
+    let cache = loaded.clone();
+    let embedded = EmbeddedModules::new();
+    let require = lua.create_function(move |lua, name: String| {
+        let cached: Value = cache.get(name.as_str())?;
+        if !cached.is_nil() {
+            return Ok(cached);
+        }
+
+        let path = operator_dir.join(name.replace('.', "/"));
+        let file = [path.with_extension("lua"), path.join("init.lua")]
+            .into_iter()
+            .find(|file| file.is_file());
+        let chunk = match (&file, embedded.get(&name)) {
+            (Some(file), _) => lua
+                .load(fs::read_to_string(file)?)
+                .set_name(format!("@{}", file.display())),
+            (None, Some(code)) => lua.load(code).set_name(format!("@embedded:{name}")),
+            (None, None) => return Err(mlua::Error::runtime(format!("no module '{name}'"))),
+        };
+        let module: Value = chunk.eval()?;
+        if module.is_nil() {
+            return Err(mlua::Error::runtime(format!(
+                "module '{name}' returned nothing"
+            )));
+        }
+        cache.set(name, &module)?;
+        Ok(module)
+    })?;
+    lua.globals().set("require", require)?;
+    Ok(loaded)
 }
 
 /// Path to user's custom screen script
@@ -281,6 +303,8 @@ pub struct LuaRuntime {
     lua: Lua,
     /// Tool state shared with Lua callbacks
     tool_state: LuaToolState,
+    /// Modules `require` has already loaded
+    loaded_modules: Table,
     /// Path to currently loaded user script (None = embedded default)
     loaded_script_path: Option<PathBuf>,
     /// Last modification time of loaded script
@@ -301,151 +325,15 @@ impl LuaRuntime {
         register_embedded_modules(&lua)
             .map_err(|e| anyhow::anyhow!("failed to register embedded modules: {}", e))?;
 
-        // Run bootstrap to install custom searcher in package.searchers
-        run_bootstrap(&lua).map_err(|e| anyhow::anyhow!("failed to run Lua bootstrap: {}", e))?;
+        let loaded_modules = install_require(&lua, paths::config_dir().join("lua"))
+            .map_err(|e| anyhow::anyhow!("failed to set up require: {}", e))?;
 
-        // Get package.loaded for registering modules
-        let package: Table = lua.globals().get("package")?;
-        let loaded: Table = package.get("loaded")?;
-
-        // Load the input module (provides escape sequence parsing, input buffer)
-        lua.load(INPUT_MODULE)
-            .set_name("embedded:ui/input.lua")
+        // Our Lua and operators' scripts use these without requiring them. `ui.mode` also
+        // defines the global on_input().
+        lua.load("require 'ui.mode'; inspect = require 'inspect'; commands = require 'commands'")
+            .set_name("startup")
             .exec()
-            .map_err(|e| anyhow::anyhow!("failed to load embedded input module: {}", e))?;
-
-        // Get the module table that was set as global 'input'
-        let input_chunk: Table = lua
-            .globals()
-            .get("input")
-            .map_err(|e| anyhow::anyhow!("input module not set globally: {}", e))?;
-        loaded.set("ui.input", input_chunk)?;
-
-        // Load the inspect module (for debugging, table formatting)
-        let inspect_chunk = lua
-            .load(INSPECT_MODULE)
-            .set_name("embedded:lib/inspect.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load embedded inspect module: {}", e))?;
-
-        loaded.set("inspect", inspect_chunk.clone())?;
-        lua.globals().set("inspect", inspect_chunk)?;
-
-        // Load utility library modules (required by wrap and other modules)
-        // fun.lua - functional programming library (must be loaded before wrap.lua)
-        let fun_chunk = lua
-            .load(FUN_MODULE)
-            .set_name("embedded:lib/fun.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load fun module: {}", e))?;
-        loaded.set("fun", fun_chunk)?;
-
-        // str.lua - string utilities (required by help.lua)
-        let str_chunk = lua
-            .load(STR_MODULE)
-            .set_name("embedded:lib/str.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load str module: {}", e))?;
-        loaded.set("str", str_chunk)?;
-
-        // util.lua - shared utilities (direction tables, formatters, session helpers)
-        let util_chunk = lua
-            .load(UTIL_MODULE)
-            .set_name("embedded:lib/util.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load util module: {}", e))?;
-        loaded.set("util", util_chunk)?;
-
-        // Load new UI modules (require fun to be loaded first)
-        let layout_chunk = lua
-            .load(LAYOUT_MODULE)
-            .set_name("embedded:ui/layout.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load embedded layout module: {}", e))?;
-        loaded.set("ui.layout", layout_chunk)?;
-
-        let bars_chunk = lua
-            .load(BARS_MODULE)
-            .set_name("embedded:ui/bars.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load embedded bars module: {}", e))?;
-        loaded.set("ui.bars", bars_chunk)?;
-
-        let pages_chunk = lua
-            .load(PAGES_MODULE)
-            .set_name("embedded:ui/pages.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load embedded pages module: {}", e))?;
-        loaded.set("ui.pages", pages_chunk)?;
-
-        let scroll_chunk = lua
-            .load(SCROLL_MODULE)
-            .set_name("embedded:ui/scroll.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load embedded scroll module: {}", e))?;
-        loaded.set("ui.scroll", scroll_chunk)?;
-
-        // Load mode module - defines on_input() globally
-        let mode_chunk = lua
-            .load(MODE_MODULE)
-            .set_name("embedded:ui/mode.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load embedded mode module: {}", e))?;
-        loaded.set("ui.mode", mode_chunk)?;
-
-        // page.lua - helper for commands to open pages (requires ui.pages)
-        let page_chunk = lua
-            .load(PAGE_MODULE)
-            .set_name("embedded:lib/page.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load page module: {}", e))?;
-        loaded.set("page", page_chunk)?;
-
-        // help.lua - help system (required by commands/init.lua)
-        let help_chunk = lua
-            .load(HELP_MODULE)
-            .set_name("embedded:lib/help.lua")
-            .eval::<Table>()
-            .map_err(|e| anyhow::anyhow!("failed to load help module: {}", e))?;
-        loaded.set("help", help_chunk)?;
-
-        // Pre-load all command modules into package.loaded
-        // This avoids needing load() which isn't available in Luau sandbox
-        let cmd_modules: &[(&str, &str, &str)] = &[
-            (
-                "commands.nav",
-                COMMANDS_NAV_MODULE,
-                "embedded:commands/nav.lua",
-            ),
-            (
-                "commands.room",
-                COMMANDS_ROOM_MODULE,
-                "embedded:commands/room.lua",
-            ),
-            (
-                "commands.history",
-                COMMANDS_HISTORY_MODULE,
-                "embedded:commands/history.lua",
-            ),
-        ];
-
-        for (name, code, chunk_name) in cmd_modules {
-            let module: Table = lua
-                .load(*code)
-                .set_name(*chunk_name)
-                .eval()
-                .map_err(|e| anyhow::anyhow!("failed to load {}: {}", name, e))?;
-            loaded.set(*name, module)?;
-        }
-
-        // Now load the main commands module (it will find submodules in package.loaded)
-        let commands_module: Table = lua
-            .load(COMMANDS_MODULE)
-            .set_name("embedded:commands/init.lua")
-            .eval()
-            .map_err(|e| anyhow::anyhow!("failed to load commands module: {}", e))?;
-        loaded.set("commands", commands_module.clone())?;
-        lua.globals().set("commands", commands_module)?;
+            .map_err(|e| anyhow::anyhow!("failed to load embedded modules: {}", e))?;
 
         // Load the default screen script
         lua.load(DEFAULT_SCREEN_SCRIPT)
@@ -458,7 +346,7 @@ impl LuaRuntime {
             .map_err(|e| anyhow::anyhow!("failed to set Lua memory limit: {}", e))?;
 
         // NOTE: sandbox(true) was considered here but breaks hot reload and
-        // reload_embedded() because it freezes package.loaded and global tables.
+        // reload_embedded() because it freezes global tables.
         // Luau already strips unsafe libs (io, os, debug, loadfile, dofile),
         // and memory limit provides the higher-priority OOM protection.
 
@@ -467,6 +355,7 @@ impl LuaRuntime {
         Ok(Self {
             lua,
             tool_state,
+            loaded_modules,
             loaded_script_path: None,
             loaded_script_mtime: None,
         })
@@ -656,29 +545,13 @@ impl LuaRuntime {
         &self.lua
     }
 
-    /// Invalidate a module in package.loaded
+    /// Forget a loaded module, so the next `require` reads it again
     ///
-    /// Clears the module from package.loaded so the next require() will reload it.
-    /// Returns true if the module was loaded (and is now cleared), false if not loaded.
-    pub fn invalidate_module(&self, module_name: &str) -> bool {
-        let result: mlua::Result<bool> = (|| {
-            let package: Table = self.lua.globals().get("package")?;
-            let loaded: Table = package.get("loaded")?;
-            let was_loaded = loaded.contains_key(module_name)?;
-            if was_loaded {
-                loaded.set(module_name, Value::Nil)?;
-                debug!("invalidated lua module: {}", module_name);
-            }
-            Ok(was_loaded)
-        })();
-
-        match result {
-            Ok(was_loaded) => was_loaded,
-            Err(e) => {
-                warn!("failed to invalidate lua module '{}': {}", module_name, e);
-                false
-            }
-        }
+    /// Returns whether it had been loaded.
+    pub fn invalidate_module(&self, module_name: &str) -> mlua::Result<bool> {
+        let was_loaded = self.loaded_modules.contains_key(module_name)?;
+        self.loaded_modules.set(module_name, Value::Nil)?;
+        Ok(was_loaded)
     }
 
     /// Check if a user script is loaded (vs embedded default)
@@ -1473,37 +1346,31 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_searcher_or_embedded_fallback() {
-        let runtime = LuaRuntime::new().expect("should create runtime");
+    fn test_require_prefers_operator_files_and_reports_their_errors() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("ui"))?;
+        std::fs::write(dir.path().join("ui/scroll.lua"), "return {mine = true}")?;
+        std::fs::write(dir.path().join("str.lua"), "return {")?;
 
-        // In standard Lua, package.searchers has our custom searcher
-        // In Luau, package.searchers is nil but sshwarma.get_embedded_module works
-        let result: bool = runtime
-            .lua
-            .load(
-                r#"
-                -- Either custom searcher is installed OR embedded module fallback works
-                local has_searchers = package.searchers ~= nil
-                local has_embedded = sshwarma and sshwarma.get_embedded_module ~= nil
-                return has_searchers or has_embedded
-            "#,
-            )
-            .eval()
-            .expect("should check module loading capability");
+        let lua = Lua::new();
+        let loaded = install_require(&lua, dir.path().to_path_buf())?;
+        lua.load(
+            r#"
+            assert(require('ui.scroll').mine, 'the operator file wins')
+            assert(require('fun') == require('fun'), 'modules load once')
+            assert(require('fun').iter, 'embedded modules still load')
+            assert(not pcall(require, 'str'), 'a broken file is an error')
+            assert(not pcall(require, 'nope'), 'an unknown module is an error')
+        "#,
+        )
+        .exec()?;
 
-        assert!(
-            result,
-            "should have either custom searcher or embedded module fallback"
-        );
+        std::fs::write(dir.path().join("ui/scroll.lua"), "return {mine = 'new'}")?;
+        loaded.set("ui.scroll", Value::Nil)?;
+        lua.load("assert(require('ui.scroll').mine == 'new', 'reloads once cleared')")
+            .exec()?;
+        Ok(())
     }
-
-    // =========================================================================
-    // compose_context integration tests
-    // =========================================================================
-
-    // =========================================================================
-    // wrap.lua Lua-level tests
-    // =========================================================================
 
     // =========================================================================
     // Hot-reload tests

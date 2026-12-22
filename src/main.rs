@@ -113,10 +113,9 @@ fn init_telemetry() -> Result<()> {
         let service_name =
             std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "sshwarma".to_string());
 
-        let resource = opentelemetry_sdk::Resource::new(vec![opentelemetry::KeyValue::new(
-            "service.name",
-            service_name.clone(),
-        )]);
+        let resource = opentelemetry_sdk::Resource::builder()
+            .with_service_name(service_name.clone())
+            .build();
 
         // Build OTLP span exporter
         let exporter = SpanExporter::builder()
@@ -126,8 +125,8 @@ fn init_telemetry() -> Result<()> {
             .context("failed to build OTLP exporter")?;
 
         // Create tracer provider with batch export
-        let tracer_provider = opentelemetry_sdk::trace::TracerProvider::builder()
-            .with_batch_exporter(exporter, opentelemetry_sdk::runtime::Tokio)
+        let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
             .with_resource(resource.clone())
             .build();
 
@@ -145,12 +144,9 @@ fn init_telemetry() -> Result<()> {
             .build()
             .context("failed to build OTLP metrics exporter")?;
 
-        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(
-            metrics_exporter,
-            opentelemetry_sdk::runtime::Tokio,
-        )
-        .with_interval(std::time::Duration::from_secs(10))
-        .build();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(metrics_exporter)
+            .with_interval(std::time::Duration::from_secs(10))
+            .build();
 
         let meter_provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
             .with_reader(reader)

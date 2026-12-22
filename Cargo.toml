@@ -14,7 +14,7 @@ rand = "0.10"
 tokio = { version = "1", features = ["full"] }
 
 # Persistence
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -28,10 +28,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # OpenTelemetry (OTLP export for traces and metrics)
-opentelemetry = "0.27"
-opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
-opentelemetry-otlp = { version = "0.27", features = ["tonic", "metrics"] }
-tracing-opentelemetry = "0.28"
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33" }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "metrics", "trace"] }
+tracing-opentelemetry = "0.34"
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
@@ -40,21 +40,22 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "v7"] }
 
 # Filesystem watching for hot reload
-notify = "6"
+notify = "9"
 
 # Terminal output formatting
-crossterm = "0.28"
+crossterm = "0.29"
 unicode-display-width = "0.3"
 
 # Lua scripting for HUD customization
 # send feature enables Send+Sync for Lua state (needed for async handlers)
-mlua = { version = "0.10", features = ["luau", "serialize", "send"] }
+mlua = { version = "0.12", features = ["luau", "serialize", "send"] }
 
 [features]
 default = []
 testing = ["dirs", "whoami"]
 
 [dev-dependencies]
+tempfile = "3"
 tokio-test = "0.4"
 
 # Optional deps for testing feature

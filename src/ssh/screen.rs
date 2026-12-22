@@ -109,7 +109,7 @@ async fn screen_refresh_task(
             Event::Reload(module_name) => {
                 // Module changed on disk - invalidate and notify
                 let lua = lua_runtime.lock().await;
-                if lua.invalidate_module(&module_name) {
+                if lua.invalidate_module(&module_name).unwrap_or(false) {
                     // Module was loaded, now cleared - show notification
                     lua.tool_state().push_notification_with_level(
                         format!("⟳ {}", module_name),

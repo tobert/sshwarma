@@ -35,7 +35,6 @@ tests/ssh.rs       # Real SSH clients against a real server
 
 ```
 embedded/
-├── init.lua       # Module loader, searcher
 ├── screen.lua     # Main render loop, on_tick, display_width
 ├── ui/
 │   ├── bars.lua   # Bar definitions, layout
@@ -72,13 +71,8 @@ end
 
 See `/help fun` in-app or `src/embedded/help/fun.md` for full reference.
 
-**Luau module loading**: Modules must be preloaded in `LuaRuntime::new()`:
-```rust
-// BOTH steps required:
-modules.insert("foo".to_string(), FOO_MODULE);  // for get_embedded_module
-let chunk = lua.load(FOO_MODULE).set_name("embedded:lib/foo.lua").eval::<Table>()?;
-loaded.set("foo", chunk)?;  // for require()
-```
+**Modules**: add new files to `EmbeddedModules::new()` in `src/lua/mod.rs`, then `require` them by dotted name
+(`ui.scroll`). A file in `~/.config/sshwarma/lua/` replaces the embedded module of the same name.
 
 **Multiple return values**: Wrap in parens to capture only first:
 ```lua

@@ -65,6 +65,7 @@ impl SshHandler {
     }
 
     /// Dispatch a slash command via Lua command system
+    #[tracing::instrument(skip_all, fields(command = name))]
     async fn dispatch_command(
         &mut self,
         _channel: ChannelId,
@@ -72,8 +73,6 @@ impl SshHandler {
         name: &str,
         args: &str,
     ) -> Result<()> {
-        tracing::info!("dispatch_command: name={} args={}", name, args);
-
         let Some(ref lua_runtime) = self.lua_runtime else {
             tracing::error!("No Lua runtime available for command dispatch");
             return Ok(());
