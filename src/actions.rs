@@ -231,7 +231,14 @@ pub static ACTIONS: LazyLock<Vec<Action>> = LazyLock::new(|| {
                     vibe: a.vibe.as_deref(),
                     takeable: a.takeable,
                 };
-                match &a.thing {
+                // Agents often name the room itself, though the schema says to leave it out
+                let room = s.village.look(me)?.room;
+                let is_room = |name: &String| {
+                    ["here", "room", &room]
+                        .iter()
+                        .any(|word| name.trim().eq_ignore_ascii_case(word))
+                };
+                match a.thing.as_ref().filter(|name| !is_room(name)) {
                     Some(thing) => Ok(json!(s.village.change_thing(me, thing, &change)?)),
                     None => seen(s, me, s.village.change_room(me, &change)?),
                 }

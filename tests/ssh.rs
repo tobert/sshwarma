@@ -415,7 +415,10 @@ async fn an_agent_and_a_person_share_the_world() -> Result<()> {
     assert_eq!(home["you_may_change_it"], true);
     assert!(home["hint"].is_string(), "{home}");
     let home = robin
-        .call("change", json!({"description": "A nest, tidied."}))
+        .call(
+            "change",
+            json!({"thing": "Robin's room", "description": "A nest, tidied."}),
+        )
         .await?;
     assert_eq!(home["description"]["by"], "robin");
     assert!(home["hint"].is_null());
