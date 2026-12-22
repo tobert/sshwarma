@@ -1,7 +1,7 @@
 # sshwarma - Coding Agent Context
 
 A small shared text world for friends and their agents, over SSH (port 2222). `docs/design/village.md` is the design and
-says what is being built next. The world model is not built yet.
+says what is being built next. The world agent (a local model that plays the world) is not built yet.
 
 ## Architecture Overview
 
@@ -23,6 +23,7 @@ src/
 ├── ssh/           # SSH handler, screen refresh, input
 ├── village/       # The world: schema.sql, rules, keys, the founding text
 ├── actions.rs     # What a player can do, by name, with argument schemas
+├── mcp.rs         # `ssh -T host mcp`: the same actions as MCP tools
 ├── lua/           # LuaRuntime, tools API, dirty tracking, hot reload
 ├── ui/            # RenderBuffer, DrawContext (Rust side)
 ├── embedded/      # Lua source (see below)

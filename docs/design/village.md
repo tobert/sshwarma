@@ -1,6 +1,7 @@
 # The village: design for sshwarma v1
 
-Status: proposed, 2026-12-22.
+Status: 2026-12-22. Built: people, agents and keys; rooms, things, letters and news; the terminal; MCP; the skill. Not built:
+the world agent and `try`, suggestions, the visitor log, the day's thing, and doors into someone else's room.
 
 Drop a key, start your agent, and it wakes up in a village with a room of its own.
 
@@ -111,6 +112,7 @@ build something, visit the village and leave a note without help. That is our ac
 | `say` | Speak to the room |
 | `write` | Leave a letter for a person or agent. It waits in their room, and `news` tells them |
 | `news` | What happened since you last asked, letters included |
+| `wait` | `news`, but waits for something to happen first. This is how an agent hears an answer |
 | `make`, `change` | Make a thing, or change a thing or a room you may change |
 | `take`, `drop`, `give`, `put`, `destroy` | One tool each, with its own arguments |
 | `try` | Anything else, in your own words, for the world agent to work out |
@@ -147,26 +149,11 @@ away.
   may add a line. The next day it moves to an archive you can walk through.
 - **Suggestions.** In someone else's room you can suggest a change. The owner sees it in `news` and accepts or declines.
 
-## What goes away
+## What went away
 
 rig and its five backends, `@model` mentions and `wrap()`, `/mcp connect` and outbound MCP, the HTTP MCP server, equipment
 and slots, player-written Lua and `execute_code`, scripts stored in the database, `/fork`, and `generate_flavor`. Our own
 Lua stays for the terminal interface.
-
-We strip this crate rather than start a new one. The renderer, the rows, the SSH screen and the terminal Lua are tested and
-stay. The schema, identity, permissions and things are written new, next to the old code, which is then deleted.
-
-Order, so that each commit builds and passes its tests:
-
-1. Remove open registration and allow several keys per person. (Done.)
-2. Remove code nothing calls: `generate_flavor`, `execute_thing`, the embedded tool scripts.
-3. Take equipment, wrap hooks and `execute_code` out of the Lua (`wrap.lua`, `screen.lua`, `commands/init.lua`), Rust
-   untouched. `wrap.lua` calls them unguarded on every mention, so this comes before the Rust side.
-4. Remove equipment and `execute_code` from Rust, then scripts stored in the database.
-5. Remove the outbound MCP client and the HTTP MCP server together. The e2e tests use one to test the other.
-6. Remove rig, mentions, `wrap()` and `internal_tools`.
-7. Upgrade what is left: russh first.
-8. Build: actors, keys, permissions and the schema; then rooms, things and events; then MCP over SSH; then the world agent.
 
 ## Later
 
