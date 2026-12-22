@@ -114,7 +114,7 @@ fn insert_keys(
                         print,
                         agent_id,
                         key.to_openssh()?,
-                        key.comment(),
+                        key.comment().as_str_lossy(),
                         chrono::Utc::now().timestamp_millis()
                     ],
                 )

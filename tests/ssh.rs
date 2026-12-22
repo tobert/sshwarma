@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
 use russh::{client, server::Server as _};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
@@ -20,13 +20,16 @@ struct Client;
 impl client::Handler for Client {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, _key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(
+        &mut self,
+        _key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
         Ok(true)
     }
 }
 
 fn new_key() -> PrivateKey {
-    PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).expect("generate key")
+    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("generate key")
 }
 
 async fn start_server() -> Result<(Arc<Database>, std::net::SocketAddr)> {

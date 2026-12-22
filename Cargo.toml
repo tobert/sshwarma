@@ -7,8 +7,8 @@ license = "MIT"
 
 [dependencies]
 # SSH server
-russh = "0.56"
-rand = "0.8"
+russh = "0.66"
+rand = "0.10"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

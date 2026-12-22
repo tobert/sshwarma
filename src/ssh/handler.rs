@@ -8,8 +8,10 @@ use crate::ssh::screen::spawn_screen_refresh;
 use crate::ssh::session::SessionState;
 use crate::state::SharedState;
 use anyhow::{Context, Result};
-use russh::server::{self, Handle, Msg, Session};
-use russh::{Channel, ChannelId, CryptoVec, Pty};
+use russh::server::{
+    self, ChannelOpenHandle, Handle, Msg, PublicKeyOffer, Session, VerifiedPublicKey,
+};
+use russh::{Channel, ChannelId, Pty};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -257,13 +259,13 @@ impl server::Handler for SshHandler {
     async fn auth_publickey_offered(
         &mut self,
         _user: &str,
-        key: &russh::keys::PublicKey,
+        offer: PublicKeyOffer<'_>,
     ) -> Result<server::Auth, Self::Error> {
-        match self.state.db.name_for_key(key)? {
+        match self.state.db.name_for_key(offer.public_key)? {
             Some(_) => Ok(server::Auth::Accept),
             None => {
                 // The fingerprint lets an admin match a failed login to a key they were sent
-                warn!(fingerprint = %fingerprint(key), "unknown key refused");
+                warn!(fingerprint = %fingerprint(offer.public_key), "unknown key refused");
                 Ok(server::Auth::reject())
             }
         }
@@ -273,9 +275,9 @@ impl server::Handler for SshHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        key: &russh::keys::PublicKey,
+        key: VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
-        let Some(name) = self.state.db.name_for_key(key)? else {
+        let Some(name) = self.state.db.name_for_key(key.public_key)? else {
             return Ok(server::Auth::reject());
         };
         self.init_session(&name)
@@ -288,10 +290,12 @@ impl server::Handler for SshHandler {
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         info!(channel_id = ?channel.id(), "session channel opened");
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -329,7 +333,7 @@ impl server::Handler for SshHandler {
         // \x1b[H = cursor to home (0,0)
         // \x1b[?25l = hide cursor (screen refresh will show it at input position)
         let init_seq = "\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l";
-        let _ = session.data(channel, CryptoVec::from(init_seq.as_bytes()));
+        let _ = session.data(channel, init_seq);
 
         // Auto-join user to lobby and send welcome notification
         if let Err(e) = self.join_room("lobby").await {
@@ -429,7 +433,7 @@ impl server::Handler for SshHandler {
         // Exit alternate screen buffer and show cursor before disconnect
         // This restores the terminal to normal state
         let cleanup_seq = "\x1b[?25h\x1b[?1049l";
-        let _ = session.data(channel, CryptoVec::from(cleanup_seq.as_bytes()));
+        let _ = session.data(channel, cleanup_seq);
         Ok(())
     }
 }

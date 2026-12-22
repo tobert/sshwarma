@@ -7,7 +7,7 @@ use crate::lua::{LuaReloadReceiver, LuaRuntime, NotificationLevel};
 use crate::state::SharedState;
 use crate::ui::RenderBuffer;
 use russh::server::Handle;
-use russh::{ChannelId, CryptoVec};
+use russh::ChannelId;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
@@ -244,11 +244,7 @@ async fn render_screen_with_tags(
             format!("\x1b[?2026h{}\x1b[?25l\x1b[?2026l", diff_output)
         };
 
-        if handle
-            .data(channel, CryptoVec::from(final_output.as_bytes()))
-            .await
-            .is_err()
-        {
+        if handle.data(channel, final_output).await.is_err() {
             return false; // Connection closed
         }
     }

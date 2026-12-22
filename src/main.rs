@@ -31,7 +31,10 @@ async fn main() -> Result<()> {
     let key = load_or_generate_host_key(&config)?;
     let russh_config = russh::server::Config {
         keys: vec![key],
-        inactivity_timeout: Some(std::time::Duration::from_secs(20 * 60)),
+        // Someone may sit quietly for hours; only drop connections that stop answering
+        inactivity_timeout: None,
+        keepalive_interval: Some(std::time::Duration::from_secs(30)),
+        keepalive_max: 4,
         ..Default::default()
     };
 
@@ -183,11 +186,9 @@ fn load_or_generate_host_key(config: &Config) -> Result<russh::keys::PrivateKey>
         )?)
     } else {
         info!("generating new host key");
-        let key = russh::keys::PrivateKey::random(
-            &mut rand::thread_rng(),
-            russh::keys::Algorithm::Ed25519,
-        )
-        .context("failed to generate key")?;
+        let key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .context("failed to generate key")?;
 
         std::fs::write(
             &config.host_key_path,

@@ -6,6 +6,7 @@
 use anyhow::{Context, Result};
 use russh::client::{self, Handle};
 use russh::keys::agent::client::AgentClient;
+use russh::keys::agent::AgentIdentity;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
 use russh::{ChannelId, Disconnect};
 use std::path::Path;
@@ -41,9 +42,9 @@ impl SshTestClient {
         // Try SSH agent first
         if let Ok(mut agent) = AgentClient::connect_env().await {
             if let Ok(identities) = agent.request_identities().await {
-                if let Some(pubkey) = identities.first() {
+                if let Some(AgentIdentity::PublicKey { key, .. }) = identities.first() {
                     let auth_result = handle
-                        .authenticate_publickey_with(username, pubkey.clone(), None, &mut agent)
+                        .authenticate_publickey_with(username, key.clone(), None, &mut agent)
                         .await
                         .context("agent authentication failed")?;
 
@@ -277,7 +278,7 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKey,
+        _server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         Ok(true) // Accept all keys for local testing
     }
